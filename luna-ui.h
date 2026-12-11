@@ -74,7 +74,11 @@
 enum lh_style {LH_BOLD,LH_ITALIC,LH_UNDERLINE,LH_STRIKE,LH_SUPER,LH_SUB,
  LH_SIZE,LH_FACE,LH_URL,LH_FOREGROUND,LH_BACKGROUND,LH_BULLET,LH_QUOTE,LH_ALIGNMENT,LH_IMAGE};
 struct lh_span {enum lh_style kind;int32_t start,end;uint32_t value;char *text;};
-struct lh_document {uint16_t *text;size_t length,capacity;struct lh_span *spans;size_t count,span_capacity;};
+/* A tag the converter does not handle itself, which Android passes to the caller's Html.TagHandler:
+ * where in the text it opens or closes, in document order. */
+struct lh_tag {int32_t offset;bool opening;char *name;};
+struct lh_document {uint16_t *text;size_t length,capacity;struct lh_span *spans;size_t count,span_capacity;
+ struct lh_tag *tags;size_t tag_count,tag_capacity;};
 bool luna_html_parse(const char *source,unsigned flags,struct lh_document *out);
 void luna_html_document_free(struct lh_document *doc);
 
@@ -1458,9 +1462,26 @@ static bool lht_style(struct lht_frame *f,enum lh_style kind,uint32_t value,cons
  char *s=arg?lht_copy(arg,strlen(arg)):NULL;if(arg&&!s)return false;
  f->styles[f->count++]=(struct lh_span){.kind=kind,.value=value,.text=s};return true;
 }
+/* The tags HtmlToSpannedConverter handles itself; every other one is the TagHandler's. */
+static bool lht_known_tag(const char *tag)
+{
+ static const char *const known[]={"br","p","ul","ol","li","div","span","strong","b","em","cite","dfn","i","big","small",
+  "font","blockquote","tt","a","u","del","s","strike","sup","sub","img","html","body","head","title","table",NULL};
+ if(tag[0]=='h'&&tag[1]>='1'&&tag[1]<='6'&&!tag[2])return true;
+ for(size_t i=0;known[i];++i)if(!strcmp(tag,known[i]))return true;
+ return false;
+}
+static bool lht_tag_event(struct lh_document *d,const char *tag,bool opening)
+{
+ if(lht_known_tag(tag))return true;
+ if(!lht_grow((void **)&d->tags,&d->tag_capacity,d->tag_count+1,sizeof *d->tags))return false;
+ char *name=lht_copy(tag,strlen(tag));if(!name)return false;
+ d->tags[d->tag_count++]=(struct lh_tag){(int32_t)d->length,opening,name};return true;
+}
 static bool lht_close_frame(struct lh_document *d,struct lht_frame *f)
 {
  int32_t end=(int32_t)d->length;
+ if(!lht_tag_event(d,f->tag,false))return false;
  if(f->margin && !lht_newline(d,f->margin))return false;
  for(size_t i=0;i<f->count;++i){struct lh_span *s=&f->styles[i];
   int32_t last=end;
@@ -1626,7 +1647,7 @@ bool luna_html_parse(const char *source,unsigned flags,struct lh_document *d)
    }
    if(!good){for(size_t i=0;i<used;++i){free(attrs[i].name);free(attrs[i].value);}free(attrs);free(tag);break;}
    if(!strcmp(tag,"br"))good=lht_cp(d,'\n',false);
-   else {struct lht_frame f={.tag=tag};tag=NULL;good=lht_start(d,&f,attrs,used,flags);
+   else {struct lht_frame f={.tag=tag};tag=NULL;good=lht_start(d,&f,attrs,used,flags)&&lht_tag_event(d,f.tag,true);
     bool isvoid=empty||!strcmp(f.tag,"img")||!strcmp(f.tag,"hr")||!strcmp(f.tag,"meta")||!strcmp(f.tag,"link")||!strcmp(f.tag,"input")||!strcmp(f.tag,"wbr");
     if(good&&!isvoid){good=lht_grow((void **)&stack,&capacity,count+1,sizeof *stack);if(good){stack[count++]=f;memset(&f,0,sizeof f);}}
     else if(good) {good=lht_close_frame(d,&f);}
@@ -1640,7 +1661,8 @@ bool luna_html_parse(const char *source,unsigned flags,struct lh_document *d)
  return good;
 }
 void luna_html_document_free(struct lh_document *d)
-{free(d->text);for(size_t i=0;i<d->count;++i)free(d->spans[i].text);free(d->spans);memset(d,0,sizeof *d);}
+{free(d->text);for(size_t i=0;i<d->count;++i)free(d->spans[i].text);free(d->spans);
+ for(size_t i=0;i<d->tag_count;++i)free(d->tags[i].name);free(d->tags);memset(d,0,sizeof *d);}
 
 /* ---- end HTML to attributed text ---- */
 
