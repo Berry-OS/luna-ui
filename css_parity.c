@@ -646,7 +646,7 @@ static void test_synthetic_bold_metrics(void) {
         text_metrics_begin(26.0f, 1, 0, NULL);
         check_near(measure_text_width(NULL, samples[i]), width, 0.001f,
                    "synthetic bold line layout agrees with Paint measurement");
-        check_true(count_text_lines(NULL, samples[i], ceilf(width), 32.0f,
+        check_true(count_text_lines(NULL, samples[i], ceilf(width), 0.0f, 32.0f,
                                    10, 0, 0, 0) == 1,
                    "text fitting its measured width stays on one line");
         text_metrics_end();

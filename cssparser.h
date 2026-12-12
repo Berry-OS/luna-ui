@@ -127,6 +127,7 @@ typedef struct {
     CSSDeclaration *decls;    /* malloc'd; owned by the rule */
     int decl_count, decl_cap;
     int specificity; /* max of all selectors */
+    int source_order;
     /* The selector list as written, valid only while the sheet is being parsed
      * (it points into the source, or into text a nested rule owns): nesting
      * needs it to build the selectors of the rules inside this one. */
@@ -152,6 +153,7 @@ typedef struct {
     CSSAtRule *at_rules;
     int        at_rule_count;
     int        at_rule_cap;
+    int        next_source_order;
     char      *charset;
     /* error info */
     int        error_count;
@@ -1049,6 +1051,7 @@ static void sheet_add_rule(CSSStyleSheet *sheet, const CSSRule *rule) {
         sheet->rule_cap = next;
     }
     sheet->rules[sheet->rule_count++] = *rule;
+    sheet->rules[sheet->rule_count - 1].source_order = sheet->next_source_order++;
 }
 
 static void sheet_add_at(CSSStyleSheet *sheet, const CSSAtRule *at) {
@@ -1112,9 +1115,11 @@ static void parse_cond_group(Lexer *l, CSSStyleSheet *sheet, CSSCallbacks *cb,
                 g_nest_list = &nest;
                 parse_rule_block(l, inner, NULL);
                 g_nest_list = saved_nest;
+                inner->source_order = sheet->next_source_order++;
                 if (!nested_rules_push(&at, inner)) { css_rule_release(inner); free(inner); nest_release(&nest); return; }
                 for (int ni = 0; ni < nest.n; ni++) {
                     CSSRule *nr = &nest.items[ni].rule;
+                    nr->source_order = sheet->next_source_order++;
                     if (nr->selector_count > 0 && nr->decl_count > 0 && nested_rules_push(&at, nr)) { }
                     else css_rule_release(nr);
                     free(nest.items[ni].text);

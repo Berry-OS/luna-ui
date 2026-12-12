@@ -938,8 +938,8 @@ void luna_invalidate_texture(const char* path);
 int luna_update_texture_rgba(const char* key, int w, int h, const unsigned char* pixels);
 /* The same for a picture that changed only inside a rectangle (x, y, rw, rh in
  * texture rows, the way the pixels are laid out in `pixels`, which is the whole
- * w x h image).  Falls back to a full upload when the texture is not there or
- * has another size. */
+ * w x h image). Falls back to a full upload if the rectangle is invalid or
+ * the cached texture does not have the requested dimensions. */
 int luna_update_texture_rgba_rect(const char* key, int w, int h, const unsigned char* pixels,
                                   int x, int y, int rw, int rh);
 /* Set or clear element background-image via inline style (empty path clears). */
@@ -2640,6 +2640,9 @@ const char* backdrop_fs =
 #define GRID_TRACK_PX     0
 #define GRID_TRACK_FR     1
 #define GRID_TRACK_MINMAX 2
+#define GRID_TRACK_MIN_CONTENT 3
+#define GRID_TRACK_MAX_CONTENT 4
+#define GRID_TRACK_MINMAX_AUTO 5
 
 #define OVERFLOW_VISIBLE 0
 #define OVERFLOW_HIDDEN  1
@@ -2924,7 +2927,7 @@ struct LunaElement {
     int z_override;
     /* Host-managed flex `order` (see luna_set_flex_order); style resets keep it. */
     int flex_order;
-    int visibility_hidden;
+    int visibility_hidden, clip_path_empty, clip_empty;
     float transform_scale;
     float tf_ox, tf_oy;             /* transform-origin as a fraction of the box (0.5: centre) */
     float tf_oxpx, tf_oypx;         /* ... plus a length in px */
@@ -3074,6 +3077,10 @@ typedef struct { int rel; char type[32], id[64]; char cls[2][64]; int ncls; char
 #define LUNA_PS_DISABLED 4u
 #define LUNA_PS_ENABLED  8u
 #define LUNA_PS_EMPTY    16u
+#define LUNA_PS_FOCUS    32u
+#define LUNA_PS_ACTIVE   64u
+#define LUNA_PS_FOCUS_WITHIN 128u
+#define LUNA_PS_FOCUS_VISIBLE 256u
 
 typedef struct {
     char sel_type[32];
@@ -3093,6 +3100,7 @@ typedef struct {
     int  nthx_count;
     struct { int kind, a, b; } nthx[3];                                 /* kind: 1 of-type 2 last-child 3 last-of-type */
     unsigned pflags;                /* LUNA_PS_* state pseudo-classes */
+    unsigned negated_states;
     /* :has(rel simple): descendant / child / next sibling / later sibling having x */
     int  has_count;
     HasSelT has[2];
@@ -3112,6 +3120,7 @@ typedef struct {
     char selector[128];
     SimpleSelector target;
     SimpleSelector* ancestors;          /* ancestor_count entries, kept by rule_text_keep(); NULL when 0 */
+    int media_query;                    /* one-based index, 0 for unconditional */
     int ancestor_count;
     /* CSS resolves equal-specificity declarations by source order.  Keep it
        explicitly: qsort is deliberately unstable for equal keys, which used
@@ -3291,6 +3300,7 @@ typedef struct {
     int pct_top; float raw_top; float raw_top_off;
 
     int has_visibility; int visibility_hidden;
+    int has_clip_path, clip_path_empty, has_clip, clip_empty;
     int has_transform; float transform_scale;
     int has_tf_origin; float tf_ox, tf_oy, tf_oxpx, tf_oypx;
     int has_transform_tx; float transform_tx;
@@ -3534,9 +3544,9 @@ static int g_restyle_deferred = 0, g_restyle_pending = 0, g_pseudo_pending = 0;
  * the stylesheet holds:  g_restyle_sib_deep, a structural pseudo-class or a
  * sibling combinator in an ancestor compound (`li:first-child a`, `.a + .b
  * .c`): the siblings' whole subtrees;  g_restyle_has, a :has() on a target:
- * the ancestors themselves;  g_restyle_full, :has() in an ancestor compound:
- * the whole document, as before.  g_restyle_marks: some element carries a
- * restyle_mark. */
+ * the ancestors themselves;  g_restyle_full, :has() conditions whose
+ * effects can reach outside those subtrees and ancestors.  g_restyle_marks
+ * records whether any element carries a restyle_mark. */
 static int g_restyle_sib_deep = 0, g_restyle_has = 0, g_restyle_full = 0, g_restyle_marks = 0;
 /* Bumped whenever the tree's shape may have changed (sibling-index cache key). */
 static unsigned g_dom_struct_ver = 1;
@@ -3624,8 +3634,69 @@ static int* g_rule_list_off;     /* 3 * BUCKETS + 1 offsets into g_rule_lists */
 #define LUNA_RULE_WORDS g_rule_words
 #define g_rule_any    (g_rule_bits)
 static int g_rule_index_ready = 0;
-static int* g_pseudo_rules;      /* orders of the ::before / ::after rules */
+static uint64_t* g_pseudo_rule_bits;
 static int g_pseudo_rule_n;
+/* Conservative set of attributes read by selector matching. */
+static uint64_t g_selector_attrs[64];
+static HasSelT* g_has_invalidation;
+static int g_has_invalidation_count, g_has_invalidation_cap, g_has_invalidation_overflow;
+
+/* These :has() selectors can affect boxes outside the ordinary subtree.
+ * Record their operands so unrelated attribute changes stay local. */
+static void selector_note_has(const HasSelT* operand) {
+    if (g_has_invalidation_overflow) return;
+    for (int i = 0; i < g_has_invalidation_count; i++)
+        if (!memcmp(&g_has_invalidation[i], operand, sizeof *operand)) return;
+    if (g_has_invalidation_count == 256) {
+        g_has_invalidation_overflow = 1;
+        return;
+    }
+    if (g_has_invalidation_count == g_has_invalidation_cap) {
+        int cap = g_has_invalidation_cap ? 2 * g_has_invalidation_cap : 32;
+        HasSelT* grown = (HasSelT*)realloc(g_has_invalidation, (size_t)cap * sizeof *grown);
+        if (!grown) { g_has_invalidation_overflow = 1; return; }
+        g_has_invalidation = grown;
+        g_has_invalidation_cap = cap;
+    }
+    g_has_invalidation[g_has_invalidation_count++] = *operand;
+}
+
+static unsigned selector_attr_hash(const char* name) {
+    uint32_t hash = 2166136261u;
+    for (; *name; name++) {
+        unsigned char c = (unsigned char)*name;
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        hash = (hash ^ c) * 16777619u;
+    }
+    return (hash ^ (hash >> 16)) & 4095u;
+}
+
+static void selector_note_attr(const char* name) {
+    unsigned hash = selector_attr_hash(name);
+    g_selector_attrs[hash >> 6] |= UINT64_C(1) << (hash & 63u);
+}
+
+static void selector_note_attrs(const SimpleSelector* selector) {
+    for (int i = 0; i < selector->attr_count; i++)
+        selector_note_attr(selector->attrs[i].name);
+    for (int i = 0; i < selector->not_count; i++)
+        if (selector->nots[i].kind == 3)
+            selector_note_attr(selector->nots[i].name);
+    for (int i = 0; i < selector->has_count; i++)
+        if (selector->has[i].has_attr)
+            selector_note_attr(selector->has[i].aname);
+}
+static int* g_hover_rules;
+static int g_hover_rule_n;
+static struct LunaMediaQuery {
+    const char* text;
+    int matches;
+} *g_media_queries;
+static int g_media_query_count, g_media_query_cap;
+
+static int rule_media_active(const StyleRule* rule) {
+    return !rule->media_query || g_media_queries[rule->media_query - 1].matches;
+}
 
 static unsigned rule_hash_span(const char* s, size_t n) {
     uint32_t h = 2166136261u;
@@ -3686,7 +3757,9 @@ static void rebuild_rule_index(void) {
     memset(g_rule_bits, 0, (size_t)words * sizeof(uint64_t));
     memset(off, 0, (nb + 1) * sizeof(int));
     for (int order = 0; order < rule_count; order++) {
-        int k = css_rules[g_rule_order[order]].index_bucket;
+        const StyleRule* rule = &css_rules[g_rule_order[order]];
+        if (!rule_media_active(rule)) continue;
+        int k = rule->index_bucket;
         if (k < 0) rule_bit_set(g_rule_any, order); else off[k + 1]++;
     }
     for (size_t i = 0; i < nb; i++) off[i + 1] += off[i];
@@ -3694,16 +3767,37 @@ static void rebuild_rule_index(void) {
     if (!fill) abort();
     memcpy(fill, off, nb * sizeof(int));
     for (int order = 0; order < rule_count; order++) {
-        int k = css_rules[g_rule_order[order]].index_bucket;
+        const StyleRule* rule = &css_rules[g_rule_order[order]];
+        if (!rule_media_active(rule)) continue;
+        int k = rule->index_bucket;
         if (k >= 0) lists[fill[k]++] = order;
     }
     free(fill);
-    int* pr = (int*)realloc(g_pseudo_rules, ((size_t)rule_count + 1) * sizeof(int));
-    if (!pr) abort();
-    g_pseudo_rules = pr;
+    uint64_t* pseudo = (uint64_t*)realloc(g_pseudo_rule_bits, (size_t)words * sizeof(*pseudo));
+    if (!pseudo) abort();
+    g_pseudo_rule_bits = pseudo;
+    memset(pseudo, 0, (size_t)words * sizeof(*pseudo));
+    int* hover = (int*)realloc(g_hover_rules, ((size_t)rule_count + 1) * sizeof(int));
+    if (!hover) abort();
+    g_hover_rules = hover;
     g_pseudo_rule_n = 0;
-    for (int order = 0; order < rule_count; order++)
-        if (css_rules[g_rule_order[order]].pseudo_elem) g_pseudo_rules[g_pseudo_rule_n++] = order;
+    g_hover_rule_n = 0;
+    for (int order = 0; order < rule_count; order++) {
+        int index = g_rule_order[order];
+        const StyleRule* rule = &css_rules[index];
+        if (!rule_media_active(rule)) continue;
+        if (rule->pseudo_elem && !rule->is_hover && !rule->is_active && !rule->is_focus &&
+            (rule->has_content || rule->has_bg || rule->has_gradient || rule->has_bg_image ||
+             rule->has_shadow || rule->has_width || rule->has_height || rule->has_animation ||
+             rule->has_border || (rule->has_display && !rule->display_none))) {
+            rule_bit_set(pseudo, order);
+            g_pseudo_rule_n++;
+        }
+        int hover_sensitive = rule->is_hover;
+        for (int a = 0; a < rule->ancestor_count && !hover_sensitive; a++)
+            hover_sensitive = rule->ancestors[a].is_hover;
+        if (hover_sensitive) g_hover_rules[g_hover_rule_n++] = index;
+    }
     g_rule_index_ready = 1;
 }
 
@@ -5952,12 +6046,14 @@ static void parse_background_shorthand(const char* val, StyleRule* rule) {
     buf[sizeof(buf) - 1] = '\0';
     trim_whitespace(buf);
     rule->has_bg_reset = 1;
+    /* The shorthand resets background-color even if it only sets position
+     * (e.g. background: 0 0) or specifies an image. */
+    rule->has_bg = 1;
+    rule->bg_r = rule->bg_g = rule->bg_b = rule->bg_a = 0.0f;
     if (strcmp(buf, "none") == 0) {
         /* `background: none` is a reset, not an absent declaration.  Keep a
          * transparent background declaration so the cascade clears an earlier
          * gradient/image (notably the final About title rule). */
-        rule->has_bg = 1;
-        rule->bg_r = rule->bg_g = rule->bg_b = rule->bg_a = 0.0f;
         rule->has_gradient = 0;
         rule->bg_layer_count = 0;
         rule->has_bg_image = 0;
@@ -6389,14 +6485,22 @@ static int parse_box_sizing(const char* val) {
     return BOX_CONTENT;
 }
 
+static int g_grid_tracks_are_columns = 0;
+
 static void parse_one_grid_track(const char* tok, float* size, int* type, float* min_px) {
     *type = GRID_TRACK_PX;
     *min_px = 0.0f;
-    if (strncmp(tok, "minmax(", 7) == 0) {
+    if (g_grid_tracks_are_columns && (!strcmp(tok, "min-content") || !strcmp(tok, "max-content"))) {
+        *type = tok[1] == 'i' ? GRID_TRACK_MIN_CONTENT : GRID_TRACK_MAX_CONTENT;
+        *size = 0.0f;
+    } else if (strncmp(tok, "minmax(", 7) == 0) {
         *type = GRID_TRACK_MINMAX;
         const char* mp = tok + 7;
         *min_px = parse_float_val(mp);
         const char* comma = strchr(mp, ',');
+        const char* max = comma ? comma + 1 : "";
+        while (isspace((unsigned char)*max)) max++;
+        if (g_grid_tracks_are_columns && !strncmp(max, "auto", 4)) *type = GRID_TRACK_MINMAX_AUTO;
         *size = comma ? parse_float_val(comma + 1) : 1.0f;
     } else if (strstr(tok, "fr")) {
         *type = GRID_TRACK_FR;
@@ -6406,7 +6510,6 @@ static void parse_one_grid_track(const char* tok, float* size, int* type, float*
     }
 }
 
-static int g_grid_tracks_are_columns = 0;
 static void parse_grid_tracks_depth(const char* val, float* sizes, int* types,
                                     float* mins, int* count, int recursion) {
     const char* p = val;
@@ -7055,9 +7158,14 @@ static int element_overflow_visible(int idx) {
     return 1;
 }
 
+static int element_empty_clip(const LunaElement* e) {
+    return e->clip_path_empty || (e->clip_empty && (e->position_mode == POS_ABSOLUTE || e->position_fixed));
+}
+
 static int is_paint_visible(int idx) {
     while (idx != -1) {
-        if (elements[idx].display_none || elements[idx].visibility_hidden || elements[idx].dom_detached) return 0;
+        if (elements[idx].display_none || elements[idx].visibility_hidden ||
+            element_empty_clip(&elements[idx]) || elements[idx].dom_detached) return 0;
         idx = elements[idx].parent_idx;
     }
     return 1;
@@ -7155,6 +7263,7 @@ slow:;
  * Children keep document (ascending index) order. */
 static int* g_kid_first;
 static int* g_kid_next;
+static int* g_kid_prev;
 static int g_kid_cap, g_kid_n = -1;
 static unsigned g_kid_ver;
 
@@ -7166,7 +7275,9 @@ static void luna_kids_sync(void) {
         if (a) g_kid_first = a;
         int* b = (int*)realloc(g_kid_next, sizeof(int) * (size_t)cap);
         if (b) g_kid_next = b;
-        if (!a || !b) abort();
+        int* prev = (int*)realloc(g_kid_prev, sizeof(int) * (size_t)cap);
+        if (!a || !b || !prev) abort();
+        g_kid_prev = prev;
         g_kid_cap = cap;
     }
     for (int i = 0; i < elem_count; i++) g_kid_first[i] = -1;
@@ -7176,6 +7287,20 @@ static void luna_kids_sync(void) {
         if (p < 0 || p >= elem_count) continue;
         g_kid_next[i] = g_kid_first[p];
         g_kid_first[p] = i;
+    }
+    int prev_root = -1;
+    for (int i = 0; i < elem_count; i++) {
+        g_kid_prev[i] = -1;
+        if (elements[i].parent_idx != -1) continue;
+        g_kid_prev[i] = prev_root;
+        if (!elements[i].luna_internal) prev_root = i;
+    }
+    for (int i = 0; i < elem_count; i++) {
+        int prev = -1;
+        for (int c = g_kid_first[i]; c != -1; c = g_kid_next[c]) {
+            g_kid_prev[c] = prev;
+            if (!elements[c].luna_internal) prev = c;
+        }
     }
     g_kid_n = elem_count;
     g_kid_ver = g_dom_struct_ver;
@@ -7189,6 +7314,11 @@ static int luna_first_kid(int idx) {
 
 /* Nearest preceding non-internal sibling of idx, or -1. */
 static int element_prev_sibling(int idx) {
+    if (idx < elem_count) {
+        luna_kids_sync();
+        return g_kid_prev[idx];
+    }
+    /* The HTML parser styles its next element before counting it. */
     int parent = elements[idx].parent_idx;
     for (int i = idx - 1; i >= 0; i--)
         if (elements[i].parent_idx == parent && !elements[i].luna_internal) return i;
@@ -7351,11 +7481,14 @@ static int pseudo_flags_match(unsigned f, const LunaElement* e) {
                    html_attr_get(e->dom_attrs, "selected", (char[2]){0}, 2) >= 0;
         if (!on) return 0;
     }
-    int control = !strcmp(t, "input") || !strcmp(t, "button") || !strcmp(t, "select") || !strcmp(t, "textarea") ||
-                  !strcmp(t, "fieldset") || !strcmp(t, "option");
-    int disabled = html_attr_get(e->dom_attrs, "disabled", (char[2]){0}, 2) >= 0;
-    if ((f & LUNA_PS_DISABLED) && !(control && disabled)) return 0;
-    if ((f & LUNA_PS_ENABLED) && !(control && !disabled)) return 0;
+    if (f & (LUNA_PS_DISABLED | LUNA_PS_ENABLED)) {
+        int control = !strcmp(t, "input") || !strcmp(t, "button") || !strcmp(t, "select") ||
+                      !strcmp(t, "textarea") || !strcmp(t, "fieldset") || !strcmp(t, "option");
+        if (!control) return 0;
+        int disabled = html_attr_get(e->dom_attrs, "disabled", (char[2]){0}, 2) >= 0;
+        if ((f & LUNA_PS_DISABLED) && !disabled) return 0;
+        if ((f & LUNA_PS_ENABLED) && disabled) return 0;
+    }
     if (f & LUNA_PS_EMPTY) {
         if (e->text[0] || luna_first_kid((int)(e - elements)) != -1) return 0;
     }
@@ -7449,6 +7582,13 @@ int simple_selector_matches(SimpleSelector* s, LunaElement* e) {
     }
     if (s->nthx_count && !nthx_match(s, e)) return 0;
     if (s->pflags && !pseudo_flags_match(s->pflags, e)) return 0;
+    if (s->negated_states) {
+        int focus = e->id_idx == g_focused_element_idx;
+        if (((s->negated_states & LUNA_PS_FOCUS) && focus) ||
+            ((s->negated_states & LUNA_PS_ACTIVE) && e->is_active) ||
+            ((s->negated_states & LUNA_PS_FOCUS_WITHIN) && element_contains_focus(e->id_idx)) ||
+            ((s->negated_states & LUNA_PS_FOCUS_VISIBLE) && focus && g_focus_via_keyboard)) return 0;
+    }
     for (int i = 0; i < s->has_count; i++)
         if (!has_selector_matches((int)(e - elements), &s->has[i])) return 0;
     if (s->is_hover && !e->is_hovered) return 0;
@@ -7463,7 +7603,7 @@ int simple_selector_matches(SimpleSelector* s, LunaElement* e) {
         if (!attr_selector_matches(e, s->attrs[i].name, s->attrs[i].op, s->attrs[i].val)) return 0;
     if (!s->sel_type[0] && !s->sel_id[0] && s->sel_class_count == 0 && !s->attr_count &&
         !s->is_first_child && !s->is_last_child && !s->has_nth && !s->not_count &&
-        !s->nthx_count && !s->pflags && !s->has_count && !s->is_root)
+        !s->nthx_count && !s->pflags && !s->negated_states && !s->has_count && !s->is_root)
         return s->is_universal ? 1 : 0;
     return 1;
 }
@@ -7819,13 +7959,16 @@ static int font_token_is_size(const char* tok, float* out_px) {
     return 0;
 }
 
+#define LUNA_LINE_HEIGHT_ZERO (-0.0f)
+
 /* Parse <line-height>: normal | <number> | <length> | <percentage>. */
 static float font_parse_line_height(const char* tok) {
     if (!tok || !*tok || luna_strcasecmp(tok, "normal") == 0) return 0.0f;
     char* endp = NULL;
     float lh = strtof(tok, &endp);
     while (endp && isspace((unsigned char)*endp)) endp++;
-    if (!endp || endp == tok || lh <= 0.0f) return 0.0f;
+    if (!endp || endp == tok || lh < 0.0f) return 0.0f;
+    if (lh == 0.0f) return LUNA_LINE_HEIGHT_ZERO;
     /* Negative values are an internal marker for a font-size multiplier. */
     if (*endp == '\0' || strcmp(endp, "em") == 0) return -lh;
     if (*endp == '%') return -(lh / 100.0f);
@@ -8141,6 +8284,28 @@ static char* css_decl_end(char* p) {
         else if (*p == ';' && depth == 0) return p;
     }
     return NULL;
+}
+
+/* Common empty clip shapes used by visually hidden content. Partial shapes
+ * are left to a future clip renderer. */
+static int css_empty_clip_path(const char* val) {
+    char shape[64];
+    size_t n = strlen(val);
+    if (n >= sizeof shape) return 0;
+    for (size_t i = 0; i <= n; i++)
+        shape[i] = val[i] == ',' ? ' ' : val[i];
+    float top, right, bottom, left;
+    int end = 0;
+    if (sscanf(shape, "inset(%f%% )%n", &top, &end) == 1 && end == (int)n)
+        return top >= 50.0f;
+    if (sscanf(shape, "rect(%f %f %f %f )%n", &top, &right, &bottom, &left, &end) == 4 &&
+        end == (int)n)
+        return right <= left || bottom <= top;
+    /* Legacy clip: rect() allows pixel units on its sides. */
+    if (sscanf(shape, "rect(%fpx %fpx %fpx %fpx )%n", &top, &right, &bottom, &left, &end) == 4 &&
+        end == (int)n)
+        return right <= left || bottom <= top;
+    return 0;
 }
 
 /* font-size: a keyword, a length, or an em / % of the parent's size. */
@@ -8751,6 +8916,14 @@ void parse_declarations(char* declarations, StyleRule* rule) {
                     }
                 }
             }
+            else if (strcmp(key, "clip-path") == 0) {
+                rule->has_clip_path = 1;
+                rule->clip_path_empty = css_empty_clip_path(val);
+            }
+            else if (strcmp(key, "clip") == 0) {
+                rule->has_clip = 1;
+                rule->clip_empty = css_empty_clip_path(val);
+            }
             else if (strcmp(key, "visibility") == 0)       { rule->has_visibility = 1; rule->visibility_hidden = (strcmp(val, "hidden") == 0); }
             else if (strcmp(key, "pointer-events") == 0) { rule->has_pointer_events = 1; rule->pointer_events_none = (strcmp(val, "none") == 0); }
             else if (strcmp(key, "z-index") == 0)          { rule->has_z_index = 1; rule->z_index = atoi(val); }
@@ -9357,6 +9530,14 @@ static int apply_structural_pseudo(SimpleSelector* ss, const CSSSelectorPart* p)
         lex_skip_ws(&lx);
         if (!parse_one_selector(&lx, &sel) || sel.compound_count != 1 || sel.compounds[0].part_count != 1) return 0;
         const CSSSelectorPart* np = &sel.compounds[0].parts[0];
+        if (np->type == CSS_SEL_PSEUDO_CLASS) {
+            if (!strcmp(np->name, "focus")) ss->negated_states |= LUNA_PS_FOCUS;
+            else if (!strcmp(np->name, "active")) ss->negated_states |= LUNA_PS_ACTIVE;
+            else if (!strcmp(np->name, "focus-within")) ss->negated_states |= LUNA_PS_FOCUS_WITHIN;
+            else if (!strcmp(np->name, "focus-visible")) ss->negated_states |= LUNA_PS_FOCUS_VISIBLE;
+            else return 0;
+            return 1;
+        }
         int i = ss->not_count;
         ss->nots[i].op = 0; ss->nots[i].val[0] = '\0';
         snprintf(ss->nots[i].name, sizeof ss->nots[i].name, "%s", np->name);
@@ -9566,12 +9747,13 @@ static int simple_selector_spec(const SimpleSelector *ss) {
         spec += ss->nots[i].kind == 1 ? 100 : ss->nots[i].kind == 0 ? 1 : 10;
     spec += ss->nthx_count * 10 + ss->has_count * 10;
     for (unsigned f = ss->pflags; f; f &= f - 1) spec += 10;
+    for (unsigned f = ss->negated_states; f; f &= f - 1) spec += 10;
     return spec;
 }
 
 /* Ingest one cssparser.h CSSRule into the global css_rules[] array.
    For each selector in the rule a separate StyleRule entry is created. */
-static void ingest_parsed_rule(const CSSRule *pr) {
+static void ingest_parsed_rule(const CSSRule *pr, int media_query) {
     /* Importance belongs to each declaration, not to the selector/rule.  Two
        compact templates preserve that boundary without adding per-property
        cascade bookkeeping to LunaElement's hot style path. */
@@ -9599,6 +9781,7 @@ static void ingest_parsed_rule(const CSSRule *pr) {
                                                   d->property, kind == 0 ? ':' : '\x01', raw);
     }
     for (int i = 0; i < 2; i++) {
+        tmpl[i].media_query = media_query;
         tmpl[i].custom_props = rule_text_keep(texts[i][0], tlen[i][0]);
         tmpl[i].var_decls = rule_text_keep(texts[i][1], tlen[i][1]);
         free(texts[i][0]);
@@ -9699,14 +9882,24 @@ static void ingest_parsed_rule(const CSSRule *pr) {
             float root = rule.font_size_rel ? LUNA_REM_PX * rule.font_size : rule.font_size;
             if (root >= 1.0f && root <= 200.0f) g_rem_px = root;
         }
+        selector_note_attrs(&rule.target);
         if (selector_is_structural(&rule.target)) g_has_structural_selectors = 1;
         if (rule.target.has_count) g_restyle_has = 1;
+        for (int h = 0; h < rule.target.has_count; h++) {
+            const HasSelT* operand = &rule.target.has[h];
+            if (operand->rel == LUNA_REL_ADJ || operand->rel == LUNA_REL_SIB) {
+                g_restyle_full = 1;
+                selector_note_has(operand);
+            }
+        }
         for (int a = 0; a < rule.ancestor_count; a++) {
             const SimpleSelector* an = &rule.ancestors[a];
+            selector_note_attrs(an);
             if (selector_is_structural(an)) g_has_structural_selectors = 1;
             if (selector_is_structural(an) || an->rel == LUNA_REL_ADJ || an->rel == LUNA_REL_SIB)
                 g_restyle_sib_deep = 1;
             if (an->has_count) g_restyle_full = 1;
+            for (int h = 0; h < an->has_count; h++) selector_note_has(&an->has[h]);
         }
 
         rule.source_order = rule_count;
@@ -9936,6 +10129,20 @@ static int css_media_matches(const char* prelude) {
     return 0;
 }
 
+static int css_keep_media_query(const char* text) {
+    if (g_media_query_count == g_media_query_cap) {
+        int cap = g_media_query_cap ? g_media_query_cap * 2 : 32;
+        struct LunaMediaQuery* grown = realloc(g_media_queries, sizeof(*grown) * (size_t)cap);
+        if (!grown) return -1;
+        g_media_queries = grown;
+        g_media_query_cap = cap;
+    }
+    const char* saved = rule_text_keep(text, strlen(text));
+    if (!saved) return -1;
+    g_media_queries[g_media_query_count++] = (struct LunaMediaQuery){ saved, css_media_matches(saved) };
+    return g_media_query_count;
+}
+
 static void luna_css_resolve_sheet_variables(CSSStyleSheet* sheet) {
     if (!sheet) return;
     css_collect_custom_props(sheet);
@@ -10004,17 +10211,31 @@ void parse_css(const char* css_text) {
 
     luna_css_resolve_sheet_variables(sheet);
 
-    /* Normal rules */
-    for (int i = 0; i < sheet->rule_count && rule_count < MAX_RULES; i++)
-        ingest_parsed_rule(&sheet->rules[i]);
-
-    /* @media / @supports nested rules */
-    for (int i = 0; i < sheet->at_rule_count; i++) {
-        const CSSAtRule *at = &sheet->at_rules[i];
-        if (at->type != CSS_AT_MEDIA && at->type != CSS_AT_SUPPORTS) continue;
-        if (at->type == CSS_AT_MEDIA && !css_media_matches(at->prelude)) continue;
-        for (int j = 0; j < at->nested_rule_count && rule_count < MAX_RULES; j++)
-            ingest_parsed_rule(&at->nested_rules[j]);
+    /* The parser stores conditional and ordinary rules separately. Merge them
+     * before assigning cascade order, including rules around a nested group. */
+    struct {
+        const CSSRule* rule;
+        int media_query;
+    } *ordered = calloc((size_t)sheet->next_source_order, sizeof(*ordered));
+    if (ordered) {
+        for (int i = 0; i < sheet->rule_count; i++) {
+            const CSSRule* rule = &sheet->rules[i];
+            ordered[rule->source_order].rule = rule;
+        }
+        for (int i = 0; i < sheet->at_rule_count; i++) {
+            const CSSAtRule* at = &sheet->at_rules[i];
+            if (!at->nested_rule_count || (at->type != CSS_AT_MEDIA && at->type != CSS_AT_SUPPORTS)) continue;
+            int media = at->type == CSS_AT_MEDIA ? css_keep_media_query(at->prelude) : 0;
+            if (media < 0) continue;
+            for (int j = 0; j < at->nested_rule_count; j++) {
+                const CSSRule* rule = &at->nested_rules[j];
+                ordered[rule->source_order].rule = rule;
+                ordered[rule->source_order].media_query = media;
+            }
+        }
+        for (int i = 0; i < sheet->next_source_order && rule_count < MAX_RULES; i++)
+            if (ordered[i].rule) ingest_parsed_rule(ordered[i].rule, ordered[i].media_query);
+        free(ordered);
     }
 
     ingest_keyframes_from_sheet(sheet);
@@ -10043,9 +10264,15 @@ static int element_contains_focus(int idx) {
    state changes, descendants must re-run selector matching as browsers do. */
 static void restyle_descendants_of(int ancestor) {
     if (ancestor < 0) return;
-    for (int i = 0; i < elem_count; i++)
-        if (i != ancestor && is_descendant_of(i, ancestor))
-            (void)restyle_element_checked(&elements[i]);
+    style_match_begin();
+    for (int i = luna_first_kid(ancestor); i >= 0; ) {
+        if (!elements[i].luna_internal) (void)restyle_element_checked(&elements[i]);
+        int child = luna_first_kid(i);
+        if (child >= 0) { i = child; continue; }
+        while (i != ancestor && g_kid_next[i] < 0) i = elements[i].parent_idx;
+        i = i == ancestor ? -1 : g_kid_next[i];
+    }
+    style_match_end();
 }
 
 static void update_focus_within_styles(int idx) {
@@ -10253,6 +10480,19 @@ static void apply_var_decls(LunaElement* e, const char* s, int* am) {
  * by stylesheet rules and the element's own style="" (applied last, so it
  * wins).  am[] records which margins an author set (top right bottom left). */
 static void apply_style_rule(LunaElement* e, const StyleRule* r, int* am) {
+    if (e->generated_pseudo && r->has_content) {
+        const char* content = r->content;
+        size_t len = strlen(content);
+        e->text[0] = '\0';
+        if (len >= 2 && (content[0] == '"' || content[0] == '\'') && content[len - 1] == content[0]) {
+            snprintf(e->text, sizeof(e->text), "%.*s", (int)len - 2, content + 1);
+        } else if (len > 6 && !strncmp(content, "attr(", 5) && content[len - 1] == ')' && e->parent_idx >= 0) {
+            char attr[128];
+            snprintf(attr, sizeof(attr), "%.*s", (int)len - 6, content + 5);
+            trim_whitespace(attr);
+            html_attr_get(elements[e->parent_idx].dom_attrs, attr, e->text, sizeof(e->text));
+        }
+    }
     if (r->has_bg_reset && !e->has_custom_bg) {
         e->has_bg_image = 0;
         e->bg_image_path[0] = '\0';
@@ -10620,6 +10860,8 @@ static void apply_style_rule(LunaElement* e, const StyleRule* r, int* am) {
         e->grid_area_name[31] = '\0';
     }
     if (r->has_visibility) e->visibility_hidden = r->visibility_hidden;
+    if (r->has_clip_path) e->clip_path_empty = r->clip_path_empty;
+    if (r->has_clip) e->clip_empty = r->clip_empty;
     if (r->has_pointer_events) e->pointer_events_none = r->pointer_events_none;
     if (r->has_text_align)  { e->has_text_align = 1; e->text_align = r->text_align; }
     if (r->has_valign) e->tbl_valign = r->valign;
@@ -10629,7 +10871,7 @@ static void apply_style_rule(LunaElement* e, const StyleRule* r, int* am) {
         if (r->font_size_rel) {
             float base = (e->parent_idx >= 0 && e->parent_idx < elem_count)
                          ? elements[e->parent_idx].font_size : g_rem_px;
-            e->font_size = (base > 0 ? base : g_rem_px) * r->font_size;
+            e->font_size = base * r->font_size;
         } else e->font_size = r->font_size;
     }
     if (r->has_font_weight) e->font_bold = r->font_bold;
@@ -11003,7 +11245,7 @@ void update_element_style(LunaElement* e) {
     e->no_select = (e->parent_idx >= 0 && e->parent_idx < elem_count) ? elements[e->parent_idx].no_select : 0;
     e->css_float = e->css_clear = 0;
     e->inline_level = 0;
-    e->visibility_hidden = 0; e->cursor_pointer = 0;
+    e->visibility_hidden = e->clip_path_empty = e->clip_empty = 0; e->cursor_pointer = 0;
     e->flex_direction = FLEX_DIR_ROW; e->flex_reverse = 0;
     e->justify_content = FLEX_JUSTIFY_START;
     e->align_items = FLEX_ALIGN_STRETCH;
@@ -11325,6 +11567,7 @@ void update_element_style(LunaElement* e) {
         }
     }
 
+    if (e->generated_pseudo) e->text[0] = '\0';
     for (int order = rule_candidate_next(rule_candidates, -1);
          order >= 0;
          order = rule_candidate_next(rule_candidates, order)) {
@@ -11420,6 +11663,7 @@ void update_element_style(LunaElement* e) {
 /* Compare only geometry/intrinsic-size inputs: visual-only state (colors,
  * opacity, shadows and transforms) stays on the cheap paint path. */
 static int layout_style_changed(const LunaElement* a, const LunaElement* b) {
+    if (b->generated_pseudo && strcmp(a->text, b->text)) return 1;
 #define LUNA_LAYOUT_DIFF(f) do { if (a->f != b->f) return 1; } while (0)
 #define LUNA_LAYOUT_MEM(f)  do { if (memcmp(&a->f, &b->f, sizeof(a->f)) != 0) return 1; } while (0)
     LUNA_LAYOUT_DIFF(display_none); LUNA_LAYOUT_DIFF(display_mode);
@@ -11494,6 +11738,7 @@ static int layout_style_changed(const LunaElement* a, const LunaElement* b) {
     LUNA_LAYOUT_DIFF(scrollbar_width); LUNA_LAYOUT_DIFF(has_scrollbar_width);
     LUNA_LAYOUT_DIFF(font_size); LUNA_LAYOUT_DIFF(font_bold); LUNA_LAYOUT_DIFF(font_face);
     LUNA_LAYOUT_DIFF(font_italic); LUNA_LAYOUT_DIFF(line_height);
+    if (a->line_height == 0.0f && signbit(a->line_height) != signbit(b->line_height)) return 1;
     LUNA_LAYOUT_DIFF(white_space); LUNA_LAYOUT_DIFF(text_overflow);
     LUNA_LAYOUT_DIFF(overflow_wrap); LUNA_LAYOUT_DIFF(letter_spacing);
     LUNA_LAYOUT_DIFF(line_clamp); LUNA_LAYOUT_DIFF(text_transform);
@@ -11550,25 +11795,22 @@ static void generate_pseudo_elements_for(const unsigned char* only) {
         int par = elements[xi].parent_idx, gp = elements[xi].generated_pseudo;
         if (gp && par >= 0 && par < dom_count) have[par] |= (unsigned char)(1u << (gp & 7));
     }
+    LUNA_SCRATCH(uint64_t, candidates, g_rule_words);
     for (int ei = 0; ei < dom_count && elem_count < MAX_ELEMENTS; ei++) {
         if (only && !only[ei]) continue;
         LunaElement* host = &elements[ei];
         if (host->luna_internal) continue;
         if (host->generated_pseudo) continue;
 
-        for (int pi = 0; pi < g_pseudo_rule_n && elem_count < MAX_ELEMENTS; pi++) {
-            StyleRule* r = &css_rules[g_rule_order[g_pseudo_rules[pi]]];
-            /* Skip hover/focus/active-only pseudo rules for now */
-            if (r->is_hover || r->is_active || r->is_focus) continue;
-            if (have[ei] & (1u << (r->pseudo_elem & 7))) continue; /* already created */
-
-            /* Skip rules with no visible effect (e.g. CSS resets like
-               `*, *::before, *::after { box-sizing: border-box; }`) */
-            if (!r->has_content && !r->has_bg && !r->has_gradient &&
-                !r->has_bg_image && !r->has_shadow && !r->has_width &&
-                !r->has_height && !r->has_animation && !r->has_border &&
-                !(r->has_display && !r->display_none))
-                continue;
+        if ((have[ei] & 6u) == 6u) continue;
+        build_rule_candidates(host, candidates);
+        for (int word = 0; word < g_rule_words; word++)
+            candidates[word] &= g_pseudo_rule_bits[word];
+        for (int order = rule_candidate_next(candidates, -1);
+             order >= 0 && elem_count < MAX_ELEMENTS;
+             order = rule_candidate_next(candidates, order)) {
+            StyleRule* r = &css_rules[g_rule_order[order]];
+            if (have[ei] & (1u << (r->pseudo_elem & 7))) continue;
 
             if (!selector_matches_pseudo(r, host)) continue;
             have[ei] |= (unsigned char)(1u << (r->pseudo_elem & 7));
@@ -11594,21 +11836,6 @@ static void generate_pseudo_elements_for(const unsigned char* only) {
             pe->cur_scale = 1.0f;
             pe->anim_speed = 14.0f;
             pe->font_size = host->font_size > 0 ? host->font_size : 16;
-            /* Copy content if specified */
-            if (r->has_content) {
-                char content[128];
-                strncpy(content, r->content, sizeof(content) - 1);
-                content[sizeof(content) - 1] = '\0';
-                /* Strip quotes */
-                int clen = (int)strlen(content);
-                if (clen >= 2 && (content[0] == '"' || content[0] == '\'')) {
-                    memmove(content, content + 1, (size_t)(clen - 1));
-                    clen--;
-                    if (clen > 0 && (content[clen-1] == '"' || content[clen-1] == '\''))
-                        content[clen - 1] = '\0';
-                }
-                strncpy(pe->text, content, sizeof(pe->text) - 1);
-            }
             update_element_style(pe);
             pe->pointer_events_none = 1; /* style reset clears this — restore */
             pe->cur_r = pe->r; pe->cur_g = pe->g; pe->cur_b = pe->b; pe->cur_a = pe->a;
@@ -12657,9 +12884,9 @@ float luna_measure_text(const char* text, float css_px, int bold) {
 
 static float css_used_line_height(const LunaElement* e) {
     float lh = e ? e->line_height : 0.0f;
-    float fs = (e && e->font_size > 0.0f) ? e->font_size : 16.0f;
-    if (lh < 0.0f) lh = -lh * fs;
-    if (lh <= 0.0f) lh = css_normal_line_height(fs);
+    float fs = e ? e->font_size : 16.0f;
+    if (signbit(lh)) return -lh * fs;
+    if (lh == 0.0f && fs > 0.0f) lh = css_normal_line_height(fs);
     return lh;
 }
 
@@ -12683,7 +12910,7 @@ static float css_ch_width(const LunaElement* e) {
 }
 
 static float element_text_run_width(const LunaElement* e) {
-    if (!e || !e->text[0]) return 0.0f;
+    if (!e || !e->text[0] || e->font_size <= 0.0f) return 0.0f;
     if (font_loaded) {
         FontAtlas* atlas = get_atlas(e->font_size, e->font_bold, NULL);
         text_metrics_begin(e->font_size, e->font_bold, e->font_face, atlas);
@@ -12761,6 +12988,8 @@ static float flow_leaf_text_height(LunaElement* e) {
     if (!e || !e->text[0])
         return e ? e->pad_t + e->pad_b + e->border_width * 2.0f : 0.0f;
     lh = css_used_line_height(e);
+    if (lh <= 0.0f || e->font_size <= 0.0f)
+        return lh + e->pad_t + e->pad_b + e->border_width * 2.0f;
     box_w = flow_text_available_width(e);
     max_lines = e->line_clamp > 0 ? e->line_clamp : 4096;
     if (e->white_space == 1) max_lines = 1;
@@ -13181,7 +13410,8 @@ static float flow_content_height(LunaElement* e) {
     if (idx >= 0 && idx < elem_count && has_inline_children(idx)) {
         float inner_w = e->w - e->pad_l - e->pad_r - e->border_width * 2.0f;
         if (inner_w < 0.0f) inner_w = 0.0f;
-        return inline_flow(idx, inner_w, 0) + e->pad_t + e->pad_b + e->border_width * 2.0f;
+        float height = inline_flow(idx, inner_w, 0) + e->pad_t + e->pad_b + e->border_width * 2.0f;
+        return e->text[0] ? fmaxf(height, flow_leaf_text_height(e)) : height;
     }
 
     /* Does this element have in-flow children? If so its auto height is derived
@@ -13389,7 +13619,8 @@ static float flow_content_height(LunaElement* e) {
             }
             free(floats);
         }
-        return inner + e->pad_t + e->pad_b + e->border_width * 2.0f;
+        float height = inner + e->pad_t + e->pad_b + e->border_width * 2.0f;
+        return e->text[0] ? fmaxf(height, flow_leaf_text_height(e)) : height;
     }
 
     return flow_leaf_text_height(e);
@@ -13406,6 +13637,11 @@ static float intrinsic_content_width_at(LunaElement* e, float percent_basis) {
     float result;
     int n = 0;
     float total = 0.0f, maxw = 0.0f, inline_run = 0.0f;
+    float grid_widths[MAX_GRID_TRACKS] = {0};
+    int grid_cols = e->display_mode == DISPLAY_GRID ? e->grid_col_count : 0;
+    int intrinsic_grid = 0;
+    for (int col = 0; col < grid_cols; col++)
+        if (e->grid_col_type[col] >= GRID_TRACK_MIN_CONTENT) { intrinsic_grid = 1; break; }
     if (e->has_css_width && !e->pct_w) {
         result = e->css_width;
         goto done;
@@ -13430,6 +13666,16 @@ static float intrinsic_content_width_at(LunaElement* e, float percent_basis) {
         if (ch->has_max_width && !ch->max_width_pct && cw > ch->css_max_width)
             cw = ch->css_max_width;
         cw += ch->margin_left + ch->margin_right;
+        if (intrinsic_grid) {
+            int col = ch->has_grid_col ? ch->grid_col : n % grid_cols;
+            int row, cols = 1, rows;
+            if (ch->has_grid_area) grid_area_lookup(e, ch->grid_area_name, &col, &row, &cols, &rows);
+            if (col >= 0 && col < grid_cols && cols == 1) {
+                if (e->grid_col_type[col] == GRID_TRACK_MIN_CONTENT && !ch->has_css_width)
+                    cw = min_content_width(ch) + ch->margin_left + ch->margin_right;
+                grid_widths[col] = fmaxf(grid_widths[col], cw);
+            }
+        }
         total += cw;
         if (cw > maxw) maxw = cw;
         if (ch->inline_level) {
@@ -13446,12 +13692,22 @@ static float intrinsic_content_width_at(LunaElement* e, float percent_basis) {
     if (n > 0) {
         int row = (e->display_mode == DISPLAY_FLEX && e->flex_direction == FLEX_DIR_ROW);
         float inner = row ? total + e->flex_gap * (float)(n - 1) : maxw;
+        if (intrinsic_grid) {
+            float gap = e->grid_col_gap > 0 ? e->grid_col_gap : e->flex_gap;
+            inner = gap * (float)(grid_cols - 1);
+            for (int col = 0; col < grid_cols; col++) {
+                int type = e->grid_col_type[col];
+                inner += type == GRID_TRACK_PX ? e->grid_col_track[col] :
+                         fmaxf(grid_widths[col], e->grid_col_min[col]);
+            }
+        }
         /* Direct text alongside flex children is an anonymous item, not an
            overlay.  Include it in intrinsic sizing so min-width does not
            clip icon labels such as Wi-Fi or AC power state. */
-        if (row && e->text[0]) {
-            inner += element_text_run_width(e);
-            if (n > 0) inner += e->flex_gap;
+        if (e->text[0]) {
+            float text_width = element_text_run_width(e);
+            if (row) inner += text_width + e->flex_gap;
+            else inner = fmaxf(inner, text_width);
         }
         result = inner + e->pad_l + e->pad_r + e->border_width * 2.0f;
         goto done;
@@ -13512,6 +13768,11 @@ static float intrinsic_content_width(LunaElement* e) {
  * minimum uses this, not max-content.  Keeping a separate per-layout cache
  * avoids repeating font measurement during iterative shrink distribution. */
 static float min_content_width(LunaElement* e) {
+    /* A replaced element contributes its own specified width even if it has
+     * no text. Grid min-content tracks need that for icon wrappers. */
+    if (e->has_css_width && !e->pct_w &&
+        (!strcmp(e->type, "svg") || !strcmp(e->type, "img")))
+        return css_outer_width(e, e->css_width);
     int idx = (int)(e - elements);
     if (idx >= 0 && idx < elem_count && g_min_content_width_valid[idx])
         return g_min_content_width_cache[idx];
@@ -14862,6 +15123,19 @@ static void layout_grid_container(int container_idx) {
         if (row_ty[i] == GRID_TRACK_PX && row_tr[i] <= 0.0f) row_tr[i] = inner_h / (float)rows;
     }
 
+    for (int col = 0; col < cols; col++) {
+        if (col_ty[col] < GRID_TRACK_MIN_CONTENT) continue;
+        float width = col_mn[col];
+        for (int p = 0; p < place_n; p++) {
+            if (places[p].gc != col || places[p].cspan != 1) continue;
+            LunaElement* child = &elements[places[p].idx];
+            float content = child->has_css_width && !child->pct_w ? css_outer_width(child, child->css_width) :
+                col_ty[col] == GRID_TRACK_MIN_CONTENT ? min_content_width(child) : intrinsic_content_width(child);
+            width = fmaxf(width, content + child->margin_left + child->margin_right);
+        }
+        col_tr[col] = width;
+        col_ty[col] = GRID_TRACK_PX;
+    }
     resolve_grid_tracks(inner_w, cols, col_tr, col_ty, col_mn, col_gap, col_sz);
     resolve_grid_tracks(inner_h, rows, row_tr, row_ty, row_mn, row_gap, row_sz);
 
@@ -15179,7 +15453,19 @@ static void resolve_global_layout_positions(void) {
             int cb = find_containing_block(i);
             float ox, oy, cw, ch;
             containing_block_rect(cb, &ox, &oy, &cw, &ch);
-            (void)cw; (void)ch;
+            /* rel_x/rel_y of a right/bottom-anchored box were computed in
+             * update_layout() against the containing block as it was then.  A
+             * flex item (flex:1 stage) only gets its final size afterwards, so
+             * `bottom:10px` was resolved against a 0px-high block and the box
+             * landed above the window.  Re-anchor against the settled size. */
+            if (!e->pos_overridden_x && e->has_right && !e->has_left) {
+                float off = e->pct_right ? (cw * e->raw_right + e->raw_right_off) : e->right_val;
+                e->rel_x = cw - e->w - off;
+            }
+            if (!e->pos_overridden_y && e->has_bottom && !e->has_top) {
+                float off = e->pct_bottom ? (ch * e->raw_bottom + e->raw_bottom_off) : e->bottom_val;
+                e->rel_y = ch - e->h - off;
+            }
             e->x = ox + e->rel_x + e->margin_left;
             e->y = oy + e->rel_y + e->margin_top;
         } else {
@@ -16288,7 +16574,7 @@ static void rc_build(void) {
             c->anc_tx  = 0.0f;
             c->anc_ty  = 0.0f;
             c->clip_anc = -1;
-            c->vis     = (unsigned char)(!e->display_none && !e->visibility_hidden && !e->dom_detached);
+            c->vis     = (unsigned char)(!e->display_none && !e->visibility_hidden && !element_empty_clip(e) && !e->dom_detached);
             c->clipped = 0;
             c->in_root = (unsigned char)(g_render_root < 0 || i == g_render_root);
             rc_rect_init(&c->cx, &c->cy, &c->cw, &c->ch);
@@ -16305,7 +16591,7 @@ static void rc_build(void) {
         c->anc_ty  = pc->anc_ty + pc->anc_scale *
                      ((1.0f - par->cur_scale) * tf_cy(par) +
                       par->cur_ty);
-        c->vis     = (unsigned char)(pc->vis && !e->display_none && !e->visibility_hidden && !e->dom_detached);
+        c->vis     = (unsigned char)(pc->vis && !e->display_none && !e->visibility_hidden && !element_empty_clip(e) && !e->dom_detached);
         c->in_root = (unsigned char)(g_render_root < 0 || i == g_render_root || pc->in_root);
         int cx_on = overflow_clips(par->overflow_x);
         int cy_on = overflow_clips(par->overflow_y);
@@ -18901,7 +19187,7 @@ void render_text_fx(const char* text, float x, float y, float box_w, float box_h
     const LunaElement* fx) {
     const char* text0 = text;
     g_text_letter_spacing = fx ? fx->letter_spacing : 0.0f;
-    if (!font_loaded || !text || !*text) {
+    if (!font_loaded || !text || !*text || fsize <= 0.0f) {
         g_text_letter_spacing = 0.0f;
         return;
     }
@@ -19063,7 +19349,9 @@ void render_text_fx(const char* text, float x, float y, float box_w, float box_h
             baseline = y + y_off + line_no * line_h + (line_h - cap_h) * 0.5f + cap_h;
         }
         if (baseline < y + cap_h) baseline = y + cap_h;
-        if (baseline + (line_h - cap_h) * 0.5f > y + box_h + 0.5f) break;
+        /* The first line can have ink inside the box even if its leading
+         * extends beyond the bottom edge. */
+        if (line_no && baseline + (line_h - cap_h) * 0.5f > y + box_h + 0.5f) break;
         if (g_text_rec_idx >= 0) {
             int rl = take;
             while (rl > 0 && (p[rl - 1] == ' ' || p[rl - 1] == '\t')) rl--;
@@ -19349,8 +19637,8 @@ static void set_window_cursor(void* window, int cursor_type) {
 static int hover_affects_descendants(LunaElement* e) {
     if (!g_luna_web_compat) return 1;
     if (!g_rule_index_ready) rebuild_rule_index();
-    for (int i = 0; i < rule_count; ++i) {
-        StyleRule* rule = &css_rules[i];
+    for (int i = 0; i < g_hover_rule_n; ++i) {
+        StyleRule* rule = &css_rules[g_hover_rules[i]];
         /* A matching target can change inherited values such as color. */
         if (rule->is_hover && simple_selector_matches(&rule->target, e)) return 1;
         for (int a = 0; a < rule->ancestor_count; ++a) {
@@ -21528,18 +21816,35 @@ int luna_update_texture_rgba(const char* key, int w, int h, const unsigned char*
 }
 int luna_update_texture_rgba_rect(const char* key, int w, int h, const unsigned char* pixels,
                                   int x, int y, int rw, int rh) {
-    if (!key || !*key || !pixels || w <= 0 || h <= 0) return 0;
+    if (!key || !*key || !pixels || w <= 0 || h <= 0 ||
+        (size_t)w > SIZE_MAX / 4 / (size_t)h) return 0;
+    if (x < 0 || y < 0 || rw <= 0 || rh <= 0 || rw > w - x || rh > h - y)
+        return luna_update_texture_rgba(key, w, h, pixels);
     int slot = tex_find(key);
     if (slot < 0) slot = g_tex_count;
-    if (slot == g_tex_count || !g_tex_cache[slot].tex || g_tex_cache[slot].tw != w || g_tex_cache[slot].th != h ||
-        x < 0 || y < 0 || rw <= 0 || rh <= 0 || x + rw > w || y + rh > h)
+    if (slot == g_tex_count || !g_tex_cache[slot].tex || g_tex_cache[slot].tw != w || g_tex_cache[slot].th != h)
         return luna_update_texture_rgba(key, w, h, pixels);
     TexEntry* entry = &g_tex_cache[slot];
+    const size_t stride = (size_t)w * 4, row_bytes = (size_t)rw * 4;
+    const unsigned char* source = pixels + (size_t)y * stride + (size_t)x * 4;
+    unsigned char* rows = NULL;
+    if (rw != w && rh > 1) {
+        /* GLES2 has no UNPACK_ROW_LENGTH. Pack just the changed columns for
+         * a single upload without changing the caller's pixel-store state. */
+        rows = malloc(row_bytes * (size_t)rh);
+        if (rows)
+            for (int row = 0; row < rh; ++row)
+                memcpy(rows + (size_t)row * row_bytes, source + (size_t)row * stride, row_bytes);
+    }
     glBindTexture(GL_TEXTURE_2D, entry->tex);
-    /* Whole rows: the rows are contiguous in `pixels`, so no row length is needed. */
-    (void)x; (void)rw;
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y, w, rh, GL_RGBA, GL_UNSIGNED_BYTE, pixels + (size_t)y * (size_t)w * 4);
+    if (rows || rw == w || rh == 1) {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, rows ? rows : source);
+    } else {
+        for (int row = 0; row < rh; ++row)
+            glTexSubImage2D(GL_TEXTURE_2D, 0, x, y + row, rw, 1, GL_RGBA, GL_UNSIGNED_BYTE, source + (size_t)row * stride);
+    }
     glBindTexture(GL_TEXTURE_2D, 0);
+    free(rows);
     g_probe_prepared = 0;
     for (int i = 0; i < elem_count; i++)
         if (strcmp(elements[i].bg_image_path, key) == 0) elements[i].bg_image_rev++;
@@ -21640,6 +21945,9 @@ int luna_load_css_file(const char* p) {
 void luna_reset_css(void) {
     g_rem_px = LUNA_REM_PX;
     rule_bg_layers_release_all();
+    free(g_media_queries);
+    g_media_queries = NULL;
+    g_media_query_count = g_media_query_cap = 0;
     luna_css_variables_clear();
     free(css_rules);
     css_rules = NULL;
@@ -21649,6 +21957,8 @@ void luna_reset_css(void) {
     g_keyframe_count = 0;
     g_css_from_document = 0;
     g_rule_index_ready = 0;
+    memset(g_selector_attrs, 0, sizeof g_selector_attrs);
+    g_has_invalidation_count = g_has_invalidation_overflow = 0;
     g_has_structural_selectors = 0;
     g_restyle_sib_deep = g_restyle_has = g_restyle_full = 0;
     g_restyle_pending = 0; g_pseudo_pending = 0;
@@ -21947,9 +22257,11 @@ static void dom_mark_restyle(int idx, unsigned char m) {
  * The work is recorded as marks and done by the next flush, so a script that
  * changes a hundred nodes and then reads one box pays for one restyle of what
  * changed, not a hundred restyles of the whole document. */
-static void dom_restyle_subtree(int idx) {
+static void dom_restyle_changed(int idx, int selectors_changed, int has_changed) {
     if (!dom_valid(idx)) return;
-    if (g_restyle_full && g_has_structural_selectors) {
+    if (!selectors_changed) {
+        dom_mark_restyle(idx, 1);
+    } else if (has_changed) {
         if (!g_restyle_pending) g_restyle_pending = 1;
     } else {
         dom_mark_restyle(idx, 1);
@@ -21970,6 +22282,8 @@ static void dom_restyle_subtree(int idx) {
     if (g_restyle_deferred) { g_pseudo_pending = 1; return; }
     luna_dom_flush_restyle();
 }
+
+static void dom_restyle_subtree(int idx) { dom_restyle_changed(idx, 1, g_restyle_full); }
 
 void luna_dom_restyle(int idx) { dom_restyle_subtree(idx); }
 
@@ -22292,6 +22606,14 @@ int luna_dom_set_inner_html(int idx, const char* html) {
     elements[idx].direct_text_before_children = elements[idx].text[0] != '\0';
     parse_html_into(html + lead, idx);
     int after = elem_count;
+    /* onclick="name" in the fragment: bind the registered handler, as the
+     * initial document parse does.  Without this, items added at run time
+     * (playlist rows, menus) highlight on hover but never fire. */
+    for (int i = before; i < after; i++) {
+        if (!elements[i].onclick[0]) continue;
+        EventHandler fn = lookup_js_handler(elements[i].onclick);
+        if (fn) elements[i].on_click = fn;
+    }
     /* The parsed elements were appended at the end of the array with idx as
      * their parent; they belong right after idx.  One reorder places them all
      * (inserting the top-level nodes one by one is quadratic). */
@@ -22465,23 +22787,50 @@ static int dom_attr_style_only(const char* name) {
     return 0;
 }
 
+static int dom_attr_affects_has(int idx, const char* name) {
+    if (g_has_invalidation_overflow) return 1;
+    int is_class = !luna_strcasecmp(name, "class"), is_id = !luna_strcasecmp(name, "id");
+    for (int i = 0; i < g_has_invalidation_count; i++) {
+        const HasSelT* operand = &g_has_invalidation[i];
+        if (((is_class && operand->ncls) || (is_id && operand->id[0]) ||
+             (operand->has_attr && !luna_strcasecmp(name, operand->aname))) &&
+            has_compound_matches(&elements[idx], operand))
+            return 1;
+    }
+    return 0;
+}
+
+static void dom_restyle_attribute(int idx, const char* name, int matched_before) {
+    static const char* const implicit[] = { "class", "id", "href" };
+    int layout_changed = !dom_attr_style_only(name);
+    unsigned hash = selector_attr_hash(name);
+    int selectors_changed = layout_changed ||
+                            (g_selector_attrs[hash >> 6] & (UINT64_C(1) << (hash & 63u))) != 0;
+    for (size_t i = 0; i < sizeof implicit / sizeof *implicit && !selectors_changed; i++)
+        selectors_changed = !luna_strcasecmp(name, implicit[i]);
+    int has_changed = selectors_changed && g_restyle_full &&
+                      (matched_before || dom_attr_affects_has(idx, name));
+    dom_restyle_changed(idx, selectors_changed, has_changed);
+    if (layout_changed) LUNA_LAYOUT_DIRTY();
+}
+
 int luna_dom_set_attr(int idx, const char* name, const char* value) {
     if (!dom_valid(idx) || !name || !name[0] || strlen(name) >= 64) return -1;
     if (!value) value = "";
+    int matched_before = dom_attr_affects_has(idx, name);
     if (dom_attr_write(idx, name, value) != 0) return -1;
     dom_attr_apply(idx, name, value);
-    dom_restyle_subtree(idx);
-    if (!dom_attr_style_only(name)) LUNA_LAYOUT_DIRTY();
+    dom_restyle_attribute(idx, name, matched_before);
     return 0;
 }
 
 int luna_dom_remove_attr(int idx, const char* name) {
     if (!dom_valid(idx) || !name || !name[0] || strlen(name) >= 64) return -1;
     if (!luna_dom_get_attr(idx, name, NULL, 0)) return 0;
+    int matched_before = dom_attr_affects_has(idx, name);
     if (dom_attr_write(idx, name, NULL) != 0) return -1;
     dom_attr_apply(idx, name, NULL);
-    dom_restyle_subtree(idx);
-    if (!dom_attr_style_only(name)) LUNA_LAYOUT_DIRTY();
+    dom_restyle_attribute(idx, name, matched_before);
     return 0;
 }
 void luna_parse_css(const char* c) {
@@ -22556,6 +22905,14 @@ void luna_resize(float w, float h) {
     if (w == luna_window_width && h == luna_window_height) return;
     g_probe_prepared = 0;
     luna_window_width = w; luna_window_height = h; LUNA_LAYOUT_DIRTY(); g_render_order_dirty = 1;
+    for (int i = 0; i < g_media_query_count; i++) {
+        struct LunaMediaQuery* media = &g_media_queries[i];
+        int matches = css_media_matches(media->text);
+        if (matches == media->matches) continue;
+        media->matches = matches;
+        g_rule_index_ready = 0;
+        if (!g_restyle_pending) g_restyle_pending = 1;
+    }
     g_visual_scan_needed = 1;
 }
 void luna_mark_layout_dirty(void) {
@@ -23932,10 +24289,7 @@ int luna_init(const LunaInitConfig* cfg) {
     return 1;
 }
 void luna_shutdown(void) {
-    rule_bg_layers_release_all();
-    luna_css_variables_clear();
-    g_css_generation++;
-    if (!g_css_generation) g_css_generation = 1;
+    luna_reset_css();
     luna_reset_document();
 #define LUNA_AUX_FREE(p) do { free(p); (p) = NULL; } while (0)
     LUNA_AUX_FREE(g_scroll_tick_idx); LUNA_AUX_FREE(g_scroll_container_idx); LUNA_AUX_FREE(g_css_anim_idx);
@@ -23948,8 +24302,8 @@ void luna_shutdown(void) {
     g_aux_cap = 0;
     free(elements); elements = NULL; g_elements_cap = 0; elem_count = 0;
     free(g_dom_tracked); g_dom_tracked = NULL; g_dom_tracked_n = g_dom_tracked_cap = 0;
-    free(css_rules); css_rules = NULL; g_rules_cap = 0; rule_count = 0;
     free(g_rule_order); g_rule_order = NULL;
+    free(g_hover_rules); g_hover_rules = NULL; g_hover_rule_n = 0;
     g_rule_sorted_count = 0;
     for (int i = 0; i < g_tex_count; ++i)
         if (g_tex_cache[i].tex) glDeleteTextures(1, &g_tex_cache[i].tex);
