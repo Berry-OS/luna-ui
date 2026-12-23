@@ -73,6 +73,8 @@ typedef struct LunaWindowsState {
     int redraw;
     int mouse_captured;
     int notify_icon_added;
+    LunaDropCallbackFn drop_cb;
+    void* drop_data;
     wchar_t pending_high_surrogate;
     LunaAppConfig config;
     LunaWindowsOptions options;
@@ -482,6 +484,33 @@ static int luna_win_pointer_event(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 #endif
 
+/* Files dragged onto the window arrive as one WM_DROPFILES with every path. */
+static void luna_win_set_drop_handler(LunaDropCallbackFn cb, void* data) {
+    luna_win.drop_cb = cb;
+    luna_win.drop_data = data;
+    DragAcceptFiles(luna_win.hwnd, cb != NULL);
+}
+
+static void luna_win_drop(HDROP drop) {
+    UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, NULL, 0), got = 0;
+    char** paths = (char**)calloc(count ? count : 1, sizeof(*paths));
+    for (UINT i = 0; paths && i < count; ++i) {
+        UINT len = DragQueryFileW(drop, i, NULL, 0);
+        wchar_t* wide = (wchar_t*)malloc(((size_t)len + 1) * sizeof(*wide));
+        if (wide && DragQueryFileW(drop, i, wide, len + 1)) {
+            int bytes = WideCharToMultiByte(CP_UTF8, 0, wide, -1, NULL, 0, NULL, NULL);
+            char* path = (char*)malloc(bytes > 0 ? (size_t)bytes : 1);
+            if (path && WideCharToMultiByte(CP_UTF8, 0, wide, -1, path, bytes, NULL, NULL)) paths[got++] = path;
+            else free(path);
+        }
+        free(wide);
+    }
+    if (luna_win.drop_cb && got) luna_win.drop_cb((int)got, (const char**)paths, luna_win.drop_data);
+    for (UINT i = 0; i < got; ++i) free(paths[i]);
+    free(paths);
+    DragFinish(drop);
+}
+
 static LRESULT CALLBACK luna_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
 #ifdef WM_POINTERDOWN
@@ -492,6 +521,9 @@ static LRESULT CALLBACK luna_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             if (luna_win_pointer_event(hwnd, msg, wp, lp)) return 0;
             break;
 #endif
+        case WM_DROPFILES:
+            luna_win_drop((HDROP)wp);
+            return 0;
         case WM_CLOSE:
             luna_win.running = 0;
             DestroyWindow(hwnd);
@@ -717,6 +749,7 @@ int luna_app_run(const LunaAppConfig* user_cfg) {
     platform.begin_resize = luna_win_begin_resize;
     platform.set_title = luna_win_set_title;
     platform.system_notify = luna_win_system_notify;
+    platform.set_drop_handler = luna_win_set_drop_handler;
     luna_set_platform(&platform);
 
     memset(&init, 0, sizeof(init));

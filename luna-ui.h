@@ -1060,6 +1060,32 @@ const char* luna_dom_attrs(int idx);
 /* Re-resolves the element's (and its subtree's) style after a change made
  * behind the engine's back. */
 void luna_dom_restyle(int idx);
+/* The attributes of the <html> element ("class='a' lang=en"), which selectors
+ * see above <body>.  NULL: none. */
+void luna_set_html_attrs(const char* attrs);
+
+/* Selectors for scripts (querySelector, matches, closest), on the engine the
+ * stylesheets use.  luna_selector_compile() caches; NULL is a syntax error,
+ * and a result is valid until the next compile.  scope is what :scope means
+ * (-1: the root).  `host` answers the pseudo-classes only the application
+ * knows (":defined", ":target", ":modal" ...), named without the colon. */
+typedef struct LunaSelector LunaSelector;
+typedef int (*LunaPseudoFn)(const char* name, int idx);
+void luna_selector_set_host(LunaPseudoFn host);
+const LunaSelector* luna_selector_compile(const char* text);
+int luna_selector_matches(const LunaSelector* sel, int idx, int scope);
+/* The first match inside root (-1: the document) after `after` (-1: from the
+ * start) in document order, or -1. */
+int luna_selector_next(const LunaSelector* sel, int root, int after, int scope);
+
+/* The computed value of a property as getComputedStyle() reports it, for the
+ * properties kept per element; 0 for the others. */
+int luna_computed_style(int idx, const char* name, char* out, size_t cap);
+/* Whether a media query list matches now. */
+int luna_media_matches(const char* query);
+
+/* The browser's own stylesheet: any author rule beats it. */
+void luna_parse_ua_css(const char* css);
 /* A checkbox / radio's checked state (what :checked matches). */
 void luna_dom_set_checked(int idx, int checked);
 
@@ -1688,6 +1714,8 @@ void luna_html_document_free(struct lh_document *d)
 
 #if LUNA_UI_ENABLE_FONT_SCAN
 #include <dirent.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -2592,6 +2620,8 @@ const char* backdrop_fs =
 #define FLEX_JUSTIFY_CENTER        1
 #define FLEX_JUSTIFY_END           2
 #define FLEX_JUSTIFY_SPACE_BETWEEN 3
+#define FLEX_JUSTIFY_SPACE_AROUND  4
+#define FLEX_JUSTIFY_SPACE_EVENLY  5
 #define FLEX_ALIGN_START   0
 #define FLEX_ALIGN_CENTER  1
 #define FLEX_ALIGN_END     2
@@ -2601,6 +2631,7 @@ const char* backdrop_fs =
 #define LUNA_TRV_TRANSFORM 2u   /* scale / translate */
 #define FLEX_ALIGN_SPACE_BETWEEN 4
 #define FLEX_ALIGN_SPACE_AROUND  5
+#define FLEX_ALIGN_SPACE_EVENLY  6
 
 #define GRID_AUTO_FLOW_ROW     0
 #define GRID_AUTO_FLOW_COLUMN  1
@@ -2643,6 +2674,10 @@ const char* backdrop_fs =
 #define GRID_TRACK_MIN_CONTENT 3
 #define GRID_TRACK_MAX_CONTENT 4
 #define GRID_TRACK_MINMAX_AUTO 5
+#define GRID_TRACK_AUTO 6
+#define GRID_TRACK_FIT 7            /* fit-content(size) */
+#define GRID_TRACK_PCT 8
+#define GRID_TRACK_MINMAX_PX 9      /* minmax(min, size); min < 0: its content */
 
 #define OVERFLOW_VISIBLE 0
 #define OVERFLOW_HIDDEN  1
@@ -2687,6 +2722,14 @@ typedef struct {
 struct LunaElement;
 typedef LunaEventHandler EventHandler;
 
+/* A grid's tracks along one axis; elements with the same template share it. */
+typedef struct { float track[MAX_GRID_TRACKS], min[MAX_GRID_TRACKS]; int type[MAX_GRID_TRACKS]; } LunaGridTracks;
+enum { LUNA_INHERIT_SIZE = 1, LUNA_INHERIT_WEIGHT = 2, LUNA_INHERIT_FACE = 4, LUNA_INHERIT_STYLE = 8, LUNA_INHERIT_LINE = 16,
+       LUNA_INHERIT_COLOR = 32, LUNA_INHERIT_ALIGN = 64, LUNA_INHERIT_SPACE = 128, LUNA_INHERIT_LETTER = 256, LUNA_INHERIT_CASE = 512,
+       LUNA_INHERIT_BG = 1024, LUNA_INHERIT_RADIUS = 2048 };
+/* One side of a border as the cascade leaves it; *_has bits: width 0-3,
+ * style 4-7, color 8-11, currentcolor 12-15 (top right bottom left). */
+typedef struct { float w, r, g, b, a; int style; } LunaSide;
 struct LunaElement {
     int id_idx;
     int parent_idx;
@@ -2695,6 +2738,7 @@ struct LunaElement {
     float x, y, w, h;
     char text[LUNA_UI_TEXT_CAP], type[32], class_name[LUNA_CLASS_CAP], id[64];
     uint64_t class_bloom;           /* one bit per class token of class_name; see element_class_updated */
+    uint64_t attr_bloom;            /* one bit per attribute name in dom_attrs; see element_attrs_updated */
     int is_hovered, is_active, is_draggable;
     /* Text controls (<input>/<textarea>) — value lives in text[] */
     int is_input;
@@ -2768,6 +2812,10 @@ struct LunaElement {
     int has_outline;
     float padding;                       /* legacy uniform value (== pad_t) */
     float pad_t, pad_r, pad_b, pad_l;    /* resolved per-side padding */
+    int width_fit;                       /* fit-content, max-content, min-content */
+    LunaSide bside[4]; unsigned bside_has;
+    float bside_in[4];                   /* border widths the paddings include (sides that differ) */
+    float edge_pct[8], edge_px[8]; int has_edge_pct; /* percentage margins and paddings, resolved by box_edges() */
     float margin_top, margin_right, margin_bottom, margin_left;
 
     int margin_top_auto, margin_right_auto, margin_bottom_auto, margin_left_auto;
@@ -2784,7 +2832,7 @@ struct LunaElement {
        3 = editor monospace face (LUNA_FONT_MONO / system mono fallback). */
     int font_face;
     float line_height;
-    int white_space;    /* 0=normal 1=nowrap */
+    int white_space;    /* 0=normal 1=nowrap 2=pre 3=pre-wrap 4=pre-line */
     int text_overflow;  /* 0=clip 1=ellipsis */
     int overflow_wrap;  /* 0=normal 1=break-word */
     float letter_spacing;
@@ -2847,7 +2895,11 @@ struct LunaElement {
     float flex_shrink;
     float flex_basis;
     int has_flex_basis;
-    int flex_basis_auto;
+    int flex_basis_auto, flex_basis_pct;
+    int grid_rep_at, grid_rep_n, grid_rep_fit;   /* repeat(auto-fill|auto-fit): tracks [at, at + n) */
+    int display_contents;           /* no box: its children are laid out in its parent */
+    int display_kw;                 /* g_display_names index of the declared value */
+    int pct_h_auto;                 /* pct_h, taken as auto for this layout */
     int flex_child;
 
     /* Direct text following an inline child in a row flex container is an
@@ -2880,12 +2932,8 @@ struct LunaElement {
     float raw_max_height, raw_max_height_off;
 
     int grid_col_count, grid_row_count;
-    float grid_col_track[MAX_GRID_TRACKS];
-    int   grid_col_type[MAX_GRID_TRACKS];
-    float grid_col_min[MAX_GRID_TRACKS];
-    float grid_row_track[MAX_GRID_TRACKS];
-    int   grid_row_type[MAX_GRID_TRACKS];
-    float grid_row_min[MAX_GRID_TRACKS];
+    const LunaGridTracks* grid_cols;     /* shared: see grid_tracks_keep */
+    const LunaGridTracks* grid_rows;
     float grid_col_gap, grid_row_gap;
     int grid_auto_flow;
     float grid_auto_row_track, grid_auto_col_track;
@@ -2894,7 +2942,7 @@ struct LunaElement {
     int has_grid_auto_rows, has_grid_auto_columns;
 
     int grid_area_rows, grid_area_cols;
-    GridAreaRect grid_area_rects[MAX_GRID_AREAS];
+    const GridAreaRect* grid_area_rects;
     int grid_area_rect_count;
 
     int grid_col, grid_row;
@@ -2994,6 +3042,7 @@ struct LunaElement {
     int has_bg_image;
     char bg_image_path[256];
     int mask_tint;                  /* mask-image: the picture is a shape painted in the background colour */
+    int svg_dirty;                  /* its content changed: svg_src is out of date */
     int svg_src;                    /* inline <svg>: 1-based index of its markup (g_svg_src), drawn as a picture */
     GLuint bg_image_tex;
     unsigned bg_image_rev;          /* bumped when luna_update_texture_rgba() rewrites the picture in place */
@@ -3037,14 +3086,20 @@ struct LunaElement {
      * whitespace before the box, which an inline line renders as a space. */
     int anon_text;
     float flow_first_indent;
+    /* Where an inline box ends: the end of its last line and that line's
+     * height, and the first line's baseline.  flow_wrapped: the box spans the
+     * lines it shares with its neighbours. */
+    float flow_end_x, flow_last_h, flow_ascent;
+    int flow_wrapped;
     int ws_before;
+    int ws_lead;                    /* white space trimmed off the start of its own text */
     /* The custom properties this element declares ("--name:value\n"...,
      * malloc'd; NULL for none).  Lookups walk up the parents: inheritance. */
     char* css_vars;
     /* Table cells: vertical-align (TBL_VALIGN_*, 0 = inherit from row/default);
      * tables: border-spacing in px (tbl_spacing_set) and the padding the
      * last table layout added to a cell, top and bottom (undone before a relayout). */
-    int tbl_valign;
+    int tbl_valign, valign_base;
     float tbl_spacing; int tbl_spacing_set;
     float tbl_pad_t0, tbl_pad_b0;
     /* Lazy name index over css_vars once it is long (a theme's :root can hold
@@ -3063,7 +3118,7 @@ struct LunaElement {
 // --- CSS Rule ---
 
 #define MAX_SEL_CLASSES   4
-#define MAX_SEL_ANCESTORS (CSS_MAX_COMPOUNDS - 1)
+#define MAX_SEL_ANCESTORS CSS_MAX_COMPOUNDS   /* with the anchor of a :has() */
 
 /* Relation of the compound BELOW an ancestor entry (towards the target). */
 #define LUNA_REL_DESC  0   /* descendant: "A B"  */
@@ -3071,7 +3126,7 @@ struct LunaElement {
 #define LUNA_REL_ADJ   2   /* adjacent:   "A + B" */
 #define LUNA_REL_SIB   3   /* sibling:    "A ~ B" */
 
-typedef struct { int rel; char type[32], id[64]; char cls[2][64]; int ncls; char aname[32], aval[64]; char aop; int has_attr; } HasSelT;
+typedef struct { int rel; char type[32], id[64]; char cls[2][64]; int ncls; char aname[32], aval[64]; char aop; int has_attr, any_attr; } HasSelT;
 #define LUNA_PS_LINK     1u
 #define LUNA_PS_CHECKED  2u
 #define LUNA_PS_DISABLED 4u
@@ -3082,59 +3137,75 @@ typedef struct { int rel; char type[32], id[64]; char cls[2][64]; int ncls; char
 #define LUNA_PS_FOCUS_WITHIN 128u
 #define LUNA_PS_FOCUS_VISIBLE 256u
 
-typedef struct {
-    char sel_type[32];
-    char sel_id[64];
-    char sel_classes[MAX_SEL_CLASSES][64];
-    int  sel_class_count;
-    uint64_t sel_class_mask;      /* class_bloom bits of sel_classes, once sel_class_mask_ready */
-    int  sel_class_mask_ready;
-    int  is_universal;
-    int  rel;                       /* ancestors only: LUNA_REL_* */
-    int  is_first_child, is_last_child;
-    int  has_nth, nth_a, nth_b;     /* :nth-child(An+B), 1-based index */
-    /* :not(x) for a single simple selector x, up to three of them */
-    int  not_count;
-    struct { int kind; char name[64]; char op; char val[64]; } nots[3];   /* kind: 0 type 1 id 2 class 3 attribute */
-    /* :nth-of-type, :nth-last-child, :nth-last-of-type (first/last/only-of-type too) */
-    int  nthx_count;
-    struct { int kind, a, b; } nthx[3];                                 /* kind: 1 of-type 2 last-child 3 last-of-type */
+/* One attribute test, or one :not(simple) (kind: 0 type 1 id 2 class 3 attribute). */
+typedef struct { const char* name; const char* val; char op; unsigned char kind; } SelTest;
+/* kind: 1 of-type 2 last-child 3 last-of-type */
+typedef struct { int kind, a, b; } SelNth;
+struct LunaSubSel;
+
+/* One compound selector.  Strings and arrays belong to the rule text arena:
+ * a framework sheet holds tens of thousands of these. */
+typedef struct SimpleSelector {
+    const char* sel_type;           /* never NULL, like the other names */
+    const char* sel_id;
+    const char* sel_classes[MAX_SEL_CLASSES];   /* further classes are [class~=] tests */
+    uint64_t sel_class_mask;        /* class_bloom bits of sel_classes */
+    uint64_t attr_mask;             /* attr_bloom bits of attrs */
+    /* [name], [name=v], [name~=v] [name|=v] [name^=v] [name$=v] [name*=v] */
+    const SelTest* attrs;
+    const SelTest* nots;            /* :not(x) for a simple selector x */
+    const SelNth* nthx;             /* :nth-of-type, :nth-last-child ... */
+    const struct LunaSubSel* subs;  /* :has(), and every other :not() */
+    const SelTest* hosts;           /* pseudo-classes the application answers */
+    int spec;                       /* specificity, 100 / 10 / 1 */
+    int nth_a, nth_b;               /* :nth-child(An+B), 1-based index */
     unsigned pflags;                /* LUNA_PS_* state pseudo-classes */
     unsigned negated_states;
-    /* :has(rel simple): descendant / child / next sibling / later sibling having x */
-    int  has_count;
-    HasSelT has[2];
+    unsigned char sel_class_count, attr_count, not_count, nthx_count, sub_count, host_count;
+    unsigned char rel;              /* ancestors only: LUNA_REL_* */
+    unsigned char is_universal, is_first_child, is_last_child, has_nth, is_root;
     /* Dynamic pseudo-classes belong to the compound on which they appear.
        Keeping them here is required for selectors such as
        `.tooltip:hover .tooltip-text`; storing state only on the final target
        incorrectly tests the child instead of the hovered ancestor. */
-    int  is_hover, is_active, is_focus, is_focus_visible, is_focus_within;
-    int  is_root;
-    int  unsupported_pseudo;         /* fail closed; never broaden a selector */
-    /* [name], [name=v], [name~=v] [name|=v] [name^=v] [name$=v] [name*=v] */
-    int  attr_count;
-    struct { char name[32]; char op; char val[64]; } attrs[3];
+    unsigned char is_hover, is_active, is_focus, is_focus_visible, is_focus_within;
+    unsigned char is_scope;
+    unsigned char is_anchor;        /* the element a :has() is tested on */
+    unsigned char unsupported_pseudo;   /* fail closed; never broaden a selector */
 } SimpleSelector;
 
+/* A complex selector: its last compound, and the others nearest first. */
+typedef struct { SimpleSelector* target; SimpleSelector* ancestors; int ancestor_count; int lead; } SelChain;
+/* A selector list inside :not() or :has(). */
+typedef struct LunaSubSel { int has; int count; const SelChain* chains; } LunaSubSel;
+
+/* A stylesheet rule for one selector.  Its declarations are packed: the
+ * non-zero words of a StyleRule, shared by the selectors of one rule. */
 typedef struct {
-    char selector[128];
     SimpleSelector target;
-    SimpleSelector* ancestors;          /* ancestor_count entries, kept by rule_text_keep(); NULL when 0 */
+    SimpleSelector* ancestors;          /* ancestor_count entries in the arena; NULL when 0 */
+    const uint32_t* body;               /* see rule_body_open() */
+    const char* custom_props;           /* as in StyleRule, for the first pass */
+    /* class_bloom bits every ancestor-side class needs (`.a .b > .c`): an
+     * element whose ancestors' classes lack one cannot match.  anc_mask_ready
+     * once computed (the rule's ancestors are final by then). */
+    uint64_t anc_mask;
     int media_query;                    /* one-based index, 0 for unconditional */
-    int ancestor_count;
     /* CSS resolves equal-specificity declarations by source order.  Keep it
        explicitly: qsort is deliberately unstable for equal keys, which used
        to randomly let an earlier About/window rule override its later
        refinement. */
     int specificity, source_order;
-    int index_bucket;              /* immutable target key, computed at ingestion */
-    /* class_bloom bits every ancestor-side class needs (`.a .b > .c`): an
-     * element whose ancestors' classes lack one cannot match.  anc_mask_ready
-     * once computed (the rule's ancestors are final by then). */
-    uint64_t anc_mask;
-    int anc_mask_ready;
-    int is_hover, is_active, is_focus, is_focus_visible, is_focus_within;
+    int index_bucket;                   /* immutable target key, computed at ingestion */
+    short layer;                        /* css_layer_rank() */
+    unsigned char ancestor_count, important, anc_mask_ready, pseudo_elem; /* 0=none 1=before 2=after */
+    unsigned char sets_font;            /* may set font-size: read before the other declarations */
+    unsigned char pseudo_box;           /* a ::before/::after rule that makes a box */
+    unsigned char is_hover, is_active, is_focus, is_focus_visible, is_focus_within;
+} LunaRule;
 
+/* Parsed declarations. */
+typedef struct {
     int has_bg;     float bg_r, bg_g, bg_b, bg_a;
     int has_bg_reset; /* `background:` shorthand resets image/layer state */
     int has_color;  float c_r,  c_g,  c_b,  c_a;
@@ -3155,7 +3226,7 @@ typedef struct {
     int has_height; float height;
     /* width/height: auto (and the content keywords): a later rule's reset of
      * an earlier length, so layout sizes the box itself. */
-    unsigned char width_auto, height_auto;
+    unsigned char width_auto, height_auto, width_fit;
     unsigned char width_ch, width_has_cap;
     float width_cap;
     int has_padding; int has_pad_t, has_pad_r, has_pad_b, has_pad_l; float padding;
@@ -3176,11 +3247,16 @@ typedef struct {
     int has_position; int position_fixed; int position_sticky;
     int position_mode; /* 0 unset 1 static 2 relative 3 absolute */
     int has_float, css_float, has_clear, css_clear;
+    LunaSide bside[4]; unsigned bside_has;      /* web documents: borders, by side */
+    unsigned inherit;                           /* LUNA_INHERIT_*: properties set to `inherit` */
+    float edge_pct[8];              /* margins, then paddings (top right bottom left): share of the containing width */
+
 
     int has_opacity; float opacity;
     int has_cursor;  int cursor_pointer; int cursor_type;
     int has_display; int display_none;
     int has_valign, valign;
+    int valign_base;
     int has_user_select, user_select_none;
     int has_tbl_spacing; float tbl_spacing;
     int display_mode; // 0 block 1 none 2 flex 3 grid 4.. table
@@ -3196,7 +3272,8 @@ typedef struct {
     int has_gap; float flex_gap;
     int has_flex_grow; float flex_grow;
     int has_flex_shrink; float flex_shrink;
-    int has_flex_basis; float flex_basis; int flex_basis_auto;
+    int has_flex_basis; float flex_basis; int flex_basis_auto, flex_basis_pct;
+    int grid_rep_at, grid_rep_n, grid_rep_fit; int display_contents; int display_kw;
     int has_min_width; float min_width; int min_width_pct;
     int has_min_height; float min_height;
     int has_max_width; float max_width;
@@ -3267,7 +3344,6 @@ typedef struct {
     int shadow_count;
     LunaShadow shadows[LUNA_MAX_SHADOWS];
     int has_content; char content[128];
-    int pseudo_elem; /* 0=none 1=before 2=after */
 
     // Gradient: 0=none 1=linear 2=radial 3=conic 4=ellipse
     int has_gradient;
@@ -3472,7 +3548,7 @@ static void rebuild_activity_registries(void) {
     }
     g_activity_registry_dirty = 0;
 }
-StyleRule* css_rules = NULL;
+LunaRule* css_rules = NULL;
 int rule_count = 0;
 static int g_rules_cap = 0;
 
@@ -3522,7 +3598,7 @@ static int luna_ensure_rule_capacity(int needed) {
         cap = next;
     }
     if (cap > MAX_RULES) cap = MAX_RULES;
-    StyleRule* grown = (StyleRule*)realloc(css_rules, sizeof(*css_rules) * (size_t)cap);
+    LunaRule* grown = (LunaRule*)realloc(css_rules, sizeof(*css_rules) * (size_t)cap);
     if (!grown) return 0;
     int* order = (int*)realloc(g_rule_order, sizeof(int) * (size_t)cap);
     if (!order) { css_rules = grown; return 0; }
@@ -3583,33 +3659,129 @@ static void rule_bg_layers_release(LunaBgLayer* layers) {
     }
 }
 
-/* Text a rule keeps (custom properties, var() declarations); freed with the
- * rules. */
-static char** g_rule_texts = NULL;
-static int g_rule_text_count = 0, g_rule_text_cap = 0;
+/* What rules keep (selectors, custom properties, var() declarations): a bump
+ * arena, freed with the rules. */
+typedef struct RuleArena { struct RuleArena* next; size_t used, cap; } RuleArena;
+static RuleArena* g_rule_arena;
+static int g_selector_compiling;     /* the arena is the script selectors' */
+
+static void rule_arena_free(RuleArena** a) {
+    while (*a) {
+        RuleArena* next = (*a)->next;
+        free(*a);
+        *a = next;
+    }
+}
+
+static void* rule_mem(size_t n) {
+    n = (n + 7u) & ~(size_t)7u;
+    RuleArena* a = g_rule_arena;
+    if (!a || a->cap - a->used < n) {
+        size_t cap = n > 32768 ? n : 65536 - sizeof(RuleArena);
+        a = (RuleArena*)malloc(sizeof(RuleArena) + cap);
+        if (!a) return NULL;
+        a->used = 0; a->cap = cap;
+        if (cap == n && g_rule_arena) { a->next = g_rule_arena->next; g_rule_arena->next = a; }
+        else { a->next = g_rule_arena; g_rule_arena = a; }
+    }
+    void* p = (char*)(a + 1) + a->used;
+    a->used += n;
+    return p;
+}
 
 static const char* rule_text_keep(const char* s, size_t n) {
     if (!s || !n) return NULL;
-    if (g_rule_text_count == g_rule_text_cap) {
-        int cap = g_rule_text_cap ? g_rule_text_cap * 2 : 64;
-        char** g = (char**)realloc(g_rule_texts, sizeof(char*) * (size_t)cap);
-        if (!g) return NULL;
-        g_rule_texts = g;
-        g_rule_text_cap = cap;
-    }
-    char* t = (char*)malloc(n + 1);
+    char* t = (char*)rule_mem(n + 1);
     if (!t) return NULL;
     memcpy(t, s, n);
     t[n] = '\0';
-    g_rule_texts[g_rule_text_count++] = t;
     return t;
 }
 
+/* s, kept; names repeat a lot, so recent ones are shared. */
+static const char* g_rule_names[4096];
+static const char* rule_name_keep(const char* s) {
+    if (!s || !*s) return "";
+    if (g_selector_compiling) { const char* own = rule_text_keep(s, strlen(s)); return own ? own : ""; }
+    uint32_t h = 2166136261u;
+    for (const char* p = s; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u;
+    const char** slot = &g_rule_names[(h ^ (h >> 15)) & 4095u];
+    if (*slot && !strcmp(*slot, s)) return *slot;
+    const char* t = rule_text_keep(s, strlen(s));
+    if (!t) return "";
+    return *slot = t;
+}
+
+/* old[0..n) plus one item, as a new array. */
+static const void* rule_array_push(const void* old, int n, const void* item, size_t size) {
+    char* p = (char*)rule_mem((size_t)(n + 1) * size);
+    if (!p) return NULL;
+    if (n) memcpy(p, old, (size_t)n * size);
+    memcpy(p + (size_t)n * size, item, size);
+    return p;
+}
+
+static void var_bodies_clear(void);
 static void rule_bg_layers_release_all(void) {
     while (g_rule_bg_alloc_count > 0)
         free(g_rule_bg_allocs[--g_rule_bg_alloc_count]);
-    while (g_rule_text_count > 0)
-        free(g_rule_texts[--g_rule_text_count]);
+    rule_arena_free(&g_rule_arena);
+    memset(g_rule_names, 0, sizeof g_rule_names);
+    var_bodies_clear();
+}
+
+/* ── Packed declarations ─────────────────────────────────────────────────
+ * A StyleRule is kilobytes of mostly zero.  Rules store its non-zero words
+ * as runs: count, then (offset << 16 | length, words...) for each. */
+#define LUNA_RULE_WORDS32 (sizeof(StyleRule) / sizeof(uint32_t))
+typedef char luna_rule_offsets_fit[LUNA_RULE_WORDS32 < 65536u && sizeof(StyleRule) % sizeof(uint32_t) == 0 ? 1 : -1];
+
+static const uint32_t* rule_body_words(const StyleRule* r, uint32_t* words) {
+    static uint32_t out[LUNA_RULE_WORDS32 * 2 + 1];
+    static uint32_t w[LUNA_RULE_WORDS32];
+    memcpy(w, r, sizeof w);
+    uint32_t n = 1, runs = 0;
+    for (uint32_t i = 0; i < LUNA_RULE_WORDS32; ) {
+        if (!w[i]) { i++; continue; }
+        uint32_t end = i + 1;
+        while (end < LUNA_RULE_WORDS32 && (w[end] || (end + 1 < LUNA_RULE_WORDS32 && w[end + 1]))) end++;
+        out[n++] = i << 16 | (end - i);
+        memcpy(out + n, w + i, (end - i) * sizeof *w);
+        n += end - i;
+        runs++;
+        i = end;
+    }
+    out[0] = runs;
+    *words = n;
+    return out;
+}
+
+static const uint32_t* rule_body_pack(const StyleRule* r) {
+    uint32_t n;
+    const uint32_t* out = rule_body_words(r, &n);
+    uint32_t* kept = (uint32_t*)rule_mem(n * sizeof *out);
+    if (kept) memcpy(kept, out, n * sizeof *out);
+    return kept;
+}
+
+/* The declarations of a rule, valid until rule_body_close() (one at a time). */
+static union { StyleRule rule; uint32_t w[LUNA_RULE_WORDS32]; } g_rule_open;
+static const StyleRule* rule_body_open(const LunaRule* r) {
+    const uint32_t* p = r->body;
+    for (uint32_t runs = p ? *p++ : 0; runs; runs--) {
+        uint32_t at = *p >> 16, len = *p & 0xffffu;
+        memcpy(g_rule_open.w + at, p + 1, len * sizeof *p);
+        p += len + 1;
+    }
+    return &g_rule_open.rule;
+}
+static void rule_body_close(const LunaRule* r) {
+    const uint32_t* p = r->body;
+    for (uint32_t runs = p ? *p++ : 0; runs; runs--) {
+        uint32_t at = *p >> 16, len = *p & 0xffffu;
+        memset(g_rule_open.w + at, 0, len * sizeof *p);
+        p += len + 1;
+    }
 }
 
 static int element_bg_layers_ensure(LunaElement* e) {
@@ -3676,15 +3848,62 @@ static void selector_note_attr(const char* name) {
     g_selector_attrs[hash >> 6] |= UINT64_C(1) << (hash & 63u);
 }
 
+/* What the compounds inside :not() and :has() read counts too. */
+#define LUNA_FOR_SUB_COMPOUNDS(sel, c) \
+    for (int si_ = 0; si_ < (sel)->sub_count; si_++) \
+        for (int ci_ = 0; ci_ < (sel)->subs[si_].count; ci_++) \
+            for (int ai_ = -1; ai_ < (sel)->subs[si_].chains[ci_].ancestor_count; ai_++) \
+                for (const SimpleSelector* c = ai_ < 0 ? (sel)->subs[si_].chains[ci_].target \
+                                                       : &(sel)->subs[si_].chains[ci_].ancestors[ai_]; c; c = NULL)
+
 static void selector_note_attrs(const SimpleSelector* selector) {
     for (int i = 0; i < selector->attr_count; i++)
         selector_note_attr(selector->attrs[i].name);
     for (int i = 0; i < selector->not_count; i++)
         if (selector->nots[i].kind == 3)
             selector_note_attr(selector->nots[i].name);
-    for (int i = 0; i < selector->has_count; i++)
-        if (selector->has[i].has_attr)
-            selector_note_attr(selector->has[i].aname);
+    LUNA_FOR_SUB_COMPOUNDS(selector, c) selector_note_attrs(c);
+}
+
+static int selector_has_has(const SimpleSelector* s) {
+    for (int i = 0; i < s->sub_count; i++) if (s->subs[i].has) return 1;
+    LUNA_FOR_SUB_COMPOUNDS(s, c) if (selector_has_has(c)) return 1;
+    return 0;
+}
+
+static int selector_reads_hover(const SimpleSelector* s) {
+    if (s->is_hover) return 1;
+    LUNA_FOR_SUB_COMPOUNDS(s, c) if (selector_reads_hover(c)) return 1;
+    return 0;
+}
+
+/* A compound inside :has(), as an operand to compare changed elements with:
+ * what does not fit is left out, which only makes it match more. */
+static void selector_note_has_operands(const SimpleSelector* s) {
+    for (int i = 0; i < s->sub_count; i++) {
+        for (int k = 0; k < s->subs[i].count; k++) {
+            const SelChain* ch = &s->subs[i].chains[k];
+            for (int a = -1; a < ch->ancestor_count; a++) {
+                const SimpleSelector* c = a < 0 ? ch->target : &ch->ancestors[a];
+                selector_note_has_operands(c);
+                if (c->is_anchor || !s->subs[i].has) continue;
+                HasSelT h;
+                memset(&h, 0, sizeof h);
+                snprintf(h.type, sizeof h.type, "%s", c->sel_type);
+                snprintf(h.id, sizeof h.id, "%s", c->sel_id);
+                h.any_attr = (c->attr_count > 1) || c->not_count || c->sub_count || c->sel_class_count > 2;
+                for (int n = 0; n < c->sel_class_count && n < 2; n++)
+                    snprintf(h.cls[h.ncls++], sizeof h.cls[0], "%s", c->sel_classes[n]);
+                if (c->attr_count == 1 && strlen(c->attrs[0].name) < sizeof h.aname && strlen(c->attrs[0].val) < sizeof h.aval) {
+                    h.has_attr = 1;
+                    snprintf(h.aname, sizeof h.aname, "%s", c->attrs[0].name);
+                    snprintf(h.aval, sizeof h.aval, "%s", c->attrs[0].val);
+                    h.aop = c->attrs[0].op;
+                } else if (c->attr_count) h.any_attr = 1;
+                selector_note_has(&h);
+            }
+        }
+    }
 }
 static int* g_hover_rules;
 static int g_hover_rule_n;
@@ -3694,7 +3913,7 @@ static struct LunaMediaQuery {
 } *g_media_queries;
 static int g_media_query_count, g_media_query_cap;
 
-static int rule_media_active(const StyleRule* rule) {
+static int rule_media_active(const LunaRule* rule) {
     return !rule->media_query || g_media_queries[rule->media_query - 1].matches;
 }
 
@@ -3734,6 +3953,38 @@ static void element_class_updated(LunaElement* e) {
     e->class_bloom = b;
 }
 
+static uint64_t attr_bit(const char* name, size_t n) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        h = (h ^ c) * 16777619u;
+    }
+    return UINT64_C(1) << ((h ^ (h >> 15)) & 63u);
+}
+
+/* Must follow every write to dom_attrs. */
+static void element_attrs_updated(LunaElement* e) {
+    uint64_t b = 0;
+    const char* p = e->dom_attrs ? e->dom_attrs : "";
+    while (*p) {
+        while (isspace((unsigned char)*p) || *p == '/') p++;
+        const char* name = p;
+        while (*p && !isspace((unsigned char)*p) && *p != '=' && *p != '/' && *p != '>') p++;
+        if (p > name) b |= attr_bit(name, (size_t)(p - name)); else if (*p) p++;
+        while (isspace((unsigned char)*p)) p++;
+        if (*p != '=') continue;
+        p++;
+        while (isspace((unsigned char)*p)) p++;
+        if (*p == '"' || *p == '\'') {
+            const char* end = strchr(p + 1, *p);
+            if (!end) break;
+            p = end + 1;
+        } else while (*p && !isspace((unsigned char)*p) && *p != '>') p++;
+    }
+    e->attr_bloom = b;
+}
+
 /* The bucket (kind * BUCKETS + hash) a rule is filed under, or -1 for "any". */
 static int rule_bucket_of(const SimpleSelector* t) {
     if (t->sel_id[0]) return (int)rule_hash_str(t->sel_id);
@@ -3757,7 +4008,7 @@ static void rebuild_rule_index(void) {
     memset(g_rule_bits, 0, (size_t)words * sizeof(uint64_t));
     memset(off, 0, (nb + 1) * sizeof(int));
     for (int order = 0; order < rule_count; order++) {
-        const StyleRule* rule = &css_rules[g_rule_order[order]];
+        const LunaRule* rule = &css_rules[g_rule_order[order]];
         if (!rule_media_active(rule)) continue;
         int k = rule->index_bucket;
         if (k < 0) rule_bit_set(g_rule_any, order); else off[k + 1]++;
@@ -3767,7 +4018,7 @@ static void rebuild_rule_index(void) {
     if (!fill) abort();
     memcpy(fill, off, nb * sizeof(int));
     for (int order = 0; order < rule_count; order++) {
-        const StyleRule* rule = &css_rules[g_rule_order[order]];
+        const LunaRule* rule = &css_rules[g_rule_order[order]];
         if (!rule_media_active(rule)) continue;
         int k = rule->index_bucket;
         if (k >= 0) lists[fill[k]++] = order;
@@ -3784,18 +4035,15 @@ static void rebuild_rule_index(void) {
     g_hover_rule_n = 0;
     for (int order = 0; order < rule_count; order++) {
         int index = g_rule_order[order];
-        const StyleRule* rule = &css_rules[index];
+        const LunaRule* rule = &css_rules[index];
         if (!rule_media_active(rule)) continue;
-        if (rule->pseudo_elem && !rule->is_hover && !rule->is_active && !rule->is_focus &&
-            (rule->has_content || rule->has_bg || rule->has_gradient || rule->has_bg_image ||
-             rule->has_shadow || rule->has_width || rule->has_height || rule->has_animation ||
-             rule->has_border || (rule->has_display && !rule->display_none))) {
+        if (rule->pseudo_box) {
             rule_bit_set(pseudo, order);
             g_pseudo_rule_n++;
         }
-        int hover_sensitive = rule->is_hover;
+        int hover_sensitive = rule->is_hover || selector_reads_hover(&rule->target);
         for (int a = 0; a < rule->ancestor_count && !hover_sensitive; a++)
-            hover_sensitive = rule->ancestors[a].is_hover;
+            hover_sensitive = selector_reads_hover(&rule->ancestors[a]);
         if (hover_sensitive) g_hover_rules[g_hover_rule_n++] = index;
     }
     g_rule_index_ready = 1;
@@ -3805,6 +4053,11 @@ static void rule_bucket_or(uint64_t* dst, int bucket) {
     for (int i = g_rule_list_off[bucket]; i < g_rule_list_off[bucket + 1]; i++)
         rule_bit_set(dst, g_rule_lists[i]);
 }
+
+/* The <html> element: documents are rooted at <body>, and selectors see this
+ * one above it (luna_set_html_attrs). */
+static LunaElement g_html = { .type = "html", .parent_idx = -1, .id_idx = -1 };
+static void html_element_set(const char* attrs);
 
 static int rule_ws(unsigned char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
@@ -3823,10 +4076,13 @@ static void build_rule_candidates(const LunaElement* e, uint64_t* out) {
         rule_bucket_or(out, (int)rule_hash_str(key->id));
     if (key->type[0])
         rule_bucket_or(out, (int)(LUNA_RULE_BUCKETS + rule_hash_str(key->type)));
-    if (key->parent_idx == -1 && strcmp(key->type, "body") == 0)
+    int root = key->parent_idx == -1 && strcmp(key->type, "body") == 0;
+    if (root) {
         rule_bucket_or(out, (int)(LUNA_RULE_BUCKETS + rule_hash_str("html")));
+        if (g_html.id[0]) rule_bucket_or(out, (int)rule_hash_str(g_html.id));
+    }
 
-    const char* q = key->class_name;
+    for (const char* q = key->class_name; q; q = root ? g_html.class_name : NULL, root = 0)
     while (*q) {
         while (*q && rule_ws((unsigned char)*q)) q++;
         const char* start = q;
@@ -4545,6 +4801,10 @@ static LunaDynGlyph* dyn_bake_glyph(int cp, float css_px) {
     int gh = y1 - y0;
     if (gw < 1) gw = 1;
     if (gh < 1) gh = 1;
+    /* There is one CJK face only: its bold is made here, by thickening. */
+    const float thick = g_font_bold_hint && finfo == &g_cjk_font_info ? raster_px * 0.045f : 0.0f;
+    const int thick_px = (int)ceilf(thick), glyph_w = gw;
+    gw += thick_px;
     int pad = 1;
     int need_w = gw + pad * 2;
     int need_h = gh + pad * 2;
@@ -4562,8 +4822,17 @@ static LunaDynGlyph* dyn_bake_glyph(int cp, float css_px) {
     int ax = g_dyn_pack_x + pad;
     int ay = g_dyn_pack_y + pad;
     stbtt_MakeCodepointBitmap(finfo, &g_dyn_pixels[ay * LUNA_DYN_ATLAS_W + ax],
-                              gw, gh, LUNA_DYN_ATLAS_W,
+                              glyph_w, gh, LUNA_DYN_ATLAS_W,
                               raster_scale, raster_scale, cp);
+    for (int y = 0; thick_px && y < gh; y++) {
+        unsigned char* row = &g_dyn_pixels[(ay + y) * LUNA_DYN_ATLAS_W + ax];
+        for (int x = gw - 1; x >= 0; x--) {
+            float v = x < glyph_w ? row[x] : 0;
+            for (int k = 1; k <= thick_px && k <= x; k++)
+                if (x - k < glyph_w) v = fmaxf(v, row[x - k] * fminf(1.0f, thick - (float)(k - 1)));
+            row[x] = (unsigned char)v;
+        }
+    }
 
     LunaDynGlyph* g = &g_dyn_glyphs[g_dyn_glyph_count];
     g->codepoint = cp;
@@ -4575,7 +4844,7 @@ static LunaDynGlyph* dyn_bake_glyph(int cp, float css_px) {
     g->x1 = (float)(ax + gw); g->y1 = (float)(ay + gh);
     g->draw_w = (float)gw / dpr;
     g->draw_h = (float)gh / dpr;
-    g->xoff = (float)x0 / dpr;
+    g->xoff = ((float)x0 - thick * 0.5f) / dpr;
     g->yoff = (float)y0 / dpr;
     g->xadvance = (float)advance * raster_scale / dpr;
     unsigned h = dyn_glyph_hash(cp, css_px_q2, dpr_q2);
@@ -4873,6 +5142,46 @@ unsigned char* read_file_bytes(const char* filename, long* out_size) {
     buffer[length] = 0;
     if (out_size) *out_size = length;
     return buffer;
+}
+
+/* A font file, kept for as long as the face is used.  Mapping it shares the
+ * page cache's copy and loads only the glyphs that are drawn; a CJK face alone
+ * is 16 MB.  font_bytes_free takes any face's bytes, mapped or malloc'd. */
+static struct { void* p; size_t n; } g_font_maps[8];
+
+static unsigned char* font_file_bytes(const char* path, long* out_size) {
+#if LUNA_UI_ENABLE_FONT_SCAN
+    size_t slot = 0;
+    const size_t slots = sizeof g_font_maps / sizeof g_font_maps[0];
+    while (slot < slots && g_font_maps[slot].p) slot++;
+    int fd = g_luna_platform.read_resource || slot == slots ? -1 : open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        struct stat st;
+        void* p = MAP_FAILED;
+        if (fstat(fd, &st) == 0 && st.st_size > 0)
+            p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        if (p != MAP_FAILED) {
+            g_font_maps[slot].p = p;
+            g_font_maps[slot].n = (size_t)st.st_size;
+            if (out_size) *out_size = (long)st.st_size;
+            return (unsigned char*)p;
+        }
+    }
+#endif
+    return read_file_bytes(path, out_size);
+}
+
+static void font_bytes_free(void* bytes) {
+#if LUNA_UI_ENABLE_FONT_SCAN
+    for (size_t i = 0; bytes && i < sizeof g_font_maps / sizeof g_font_maps[0]; i++)
+        if (g_font_maps[i].p == bytes) {
+            munmap(bytes, g_font_maps[i].n);
+            g_font_maps[i].p = NULL;
+            return;
+        }
+#endif
+    free(bytes);
 }
 
 char* read_file(const char* filename) {
@@ -5258,18 +5567,39 @@ void parse_color(const char* val, float* r, float* g, float* b, float* a) {
 
 /* Convert a parsed number to px based on the unit that follows it.
    Root font-size is fixed at 16px (rem == em here: no font-relative cascade). */
+static int g_luna_web_compat = 0;
 #define LUNA_REM_PX 16.0f
 /* 1rem in px: LUNA_REM_PX until a stylesheet sets html { font-size }. */
 static float g_rem_px = LUNA_REM_PX;
+/* 1em while a declaration is parsed for an element: its font size (web
+ * documents; see css_value_needs_element). */
+static float g_em_px = LUNA_REM_PX;
+static float g_em_parent_px = LUNA_REM_PX;
+
+/* The px one <unit> is, and the unit's length; 0 for none (%, a bare number). */
+static size_t css_unit(const char* u, float* px) {
+    const struct { const char* name; float px; } units[] = {
+        { "px", 1.0f }, { "rem", g_rem_px }, { "em", g_em_px }, { "vw", window_width * 0.01f }, { "vh", window_height * 0.01f },
+        { "ch", g_em_px * 0.5f }, { "ex", g_em_px * 0.5f }, { "rlh", g_rem_px * 1.5f }, { "lh", g_em_px * 1.5f }, { "pt", 96.0f / 72.0f },
+        { "svh", window_height * 0.01f }, { "dvh", window_height * 0.01f }, { "lvh", window_height * 0.01f },
+        { "svw", window_width * 0.01f }, { "dvw", window_width * 0.01f }, { "lvw", window_width * 0.01f },
+        { "vmin", fminf(window_width, window_height) * 0.01f }, { "vmax", fmaxf(window_width, window_height) * 0.01f },
+        { "vi", window_width * 0.01f }, { "vb", window_height * 0.01f },
+        { "cqw", window_width * 0.01f }, { "cqi", window_width * 0.01f }, { "cqh", window_height * 0.01f }, { "cqb", window_height * 0.01f },
+        { "cm", 96.0f / 2.54f }, { "mm", 96.0f / 25.4f }, { "in", 96.0f }, { "pc", 16.0f }, { "Q", 96.0f / 101.6f } };
+    if (!isalpha((unsigned char)*u)) return 0;
+    size_t n = 0;
+    while (isalpha((unsigned char)u[n])) n++;
+    for (size_t i = 0; i < sizeof units / sizeof *units; i++)
+        if (strlen(units[i].name) == n && !luna_strncasecmp(u, units[i].name, n)) { *px = units[i].px; return n; }
+    return 0;
+}
+
 static float apply_css_unit(float v, const char* unit) {
+    float px;
     if (!unit) return v;
     while (isspace((unsigned char)*unit)) unit++;
-    if (strncmp(unit, "rem", 3) == 0) return v * g_rem_px;
-    if (strncmp(unit, "em", 2) == 0)  return v * LUNA_REM_PX;
-    if (strncmp(unit, "pt", 2) == 0)  return v * (96.0f / 72.0f);
-    if (strncmp(unit, "vw", 2) == 0)  return v * window_width * 0.01f;
-    if (strncmp(unit, "vh", 2) == 0)  return v * window_height * 0.01f;
-    return v; /* px (default), % handled by callers */
+    return css_unit(unit, &px) ? v * px : v;   /* % is handled by callers */
 }
 
 // Parse a CSS numeric value; px passthrough, rem/em/pt converted to px.
@@ -5280,12 +5610,184 @@ static float parse_float_val(const char* v) {
 }
 
 static const char* skip_css_unit(const char* p) {
-    if (strncmp(p, "rem", 3) == 0) return p + 3;
-    if (strncmp(p, "px", 2) == 0 || strncmp(p, "em", 2) == 0 ||
-        strncmp(p, "vh", 2) == 0 || strncmp(p, "vw", 2) == 0 ||
-        strncmp(p, "pt", 2) == 0 || strncmp(p, "vmin", 4) == 0) return p + 2;
-    if (*p == '%') return p + 1;
-    return p;
+    float px;
+    return *p == '%' ? p + 1 : p + css_unit(p, &px);
+}
+
+/* ── calc() and its relatives ─────────────────────────────────────────────
+ * A value is px + pct (of whatever the property resolves against). */
+typedef struct { float px, pct; int number, bad; } CssMath;
+static CssMath css_math_sum(const char** pp, int depth);
+
+static void css_math_ws(const char** pp) { while (isspace((unsigned char)**pp)) (*pp)++; }
+
+/* The arguments of a function, folded by fn: 'c'alc, mi'n', ma'x', c'l'amp. */
+static CssMath css_math_args(const char** pp, char fn, int depth) {
+    CssMath a[3], r;
+    int n = 0;
+    memset(a, 0, sizeof a);
+    for (;;) {
+        CssMath v = css_math_sum(pp, depth + 1);
+        if (n && (fn == 'n' || fn == 'x')) {
+            /* a mix of px and % has no order here: the caller keeps the text */
+            if (v.pct != 0.0f || a[0].pct != 0.0f) { if (v.px != 0.0f || a[0].px != 0.0f) a[0].bad = 1; }
+            if (v.bad) a[0].bad = 1;
+            float x = v.px + v.pct, y = a[0].px + a[0].pct;
+            if (fn == 'n' ? x < y : x > y) { int bad = a[0].bad; a[0] = v; a[0].bad = bad; }
+        } else if (n < 3) a[n] = v;
+        n++;
+        css_math_ws(pp);
+        if (**pp != ',') break;
+        (*pp)++;
+    }
+    if (**pp == ')') (*pp)++; else a[0].bad = 1;
+    r = a[0];
+    if (fn == 'r' && n == 2 && !a[1].bad && a[1].px + a[1].pct != 0.0f) {      /* round(value, step) */
+        const float step = a[1].px + a[1].pct;
+        r.px = roundf(r.px / step) * step;
+        r.pct = roundf(r.pct / step) * step;
+    } else if (fn == 'a') { r.px = fabsf(r.px); r.pct = fabsf(r.pct); }
+    if (fn == 'l') {
+        if (n != 3 || a[0].bad || a[1].bad || a[2].bad) { r.bad = 1; return r; }
+        r = a[1];
+        if ((a[0].pct != 0.0f || a[1].pct != 0.0f || a[2].pct != 0.0f)) {
+            if (a[1].pct != 0.0f && a[0].pct == 0.0f && a[2].pct == 0.0f) r = a[2];  /* clamp(px, %, px): the usual container width */
+            else r.bad = 1;
+        } else {
+            if (r.px > a[2].px) r.px = a[2].px;
+            if (r.px < a[0].px) r.px = a[0].px;
+        }
+    }
+    return r;
+}
+
+static CssMath css_math_value(const char** pp, int depth) {
+    CssMath v;
+    memset(&v, 0, sizeof v);
+    css_math_ws(pp);
+    const char* p = *pp;
+    if (depth > 24) { v.bad = 1; return v; }
+    if (*p == '-' && (isalpha((unsigned char)p[1]) || p[1] == '(')) {
+        (*pp)++;
+        v = css_math_value(pp, depth + 1);
+        v.px = -v.px; v.pct = -v.pct;
+        return v;
+    }
+    static const struct { const char* name; char fn; } fns[] = { { "(", 'c' }, { "calc(", 'c' }, { "-webkit-calc(", 'c' }, { "min(", 'n' }, { "max(", 'x' }, { "clamp(", 'l' }, { "round(", 'r' }, { "abs(", 'a' } };
+    for (size_t i = 0; i < sizeof fns / sizeof *fns; i++) {
+        size_t n = strlen(fns[i].name);
+        if (luna_strncasecmp(p, fns[i].name, n)) continue;
+        *pp = p + n;
+        return css_math_args(pp, fns[i].fn, depth);
+    }
+    char* end;
+    v.px = strtof(p, &end);
+    if (end == p) { v.bad = 1; return v; }
+    float unit;
+    size_t n = css_unit(end, &unit);
+    if (*end == '%') { v.pct = v.px; v.px = 0.0f; end++; }
+    else if (n) { v.px *= unit; end += n; }
+    else if (isalpha((unsigned char)*end)) v.bad = 1;       /* deg, s, fr ...: not a length */
+    else v.number = 1;
+    *pp = end;
+    return v;
+}
+
+static CssMath css_math_product(const char** pp, int depth) {
+    CssMath a = css_math_value(pp, depth);
+    for (;;) {
+        css_math_ws(pp);
+        char op = **pp;
+        if (a.bad || (op != '*' && op != '/')) return a;
+        (*pp)++;
+        CssMath b = css_math_value(pp, depth);
+        if (b.bad) { a.bad = 1; return a; }
+        if (op == '*') {
+            if (!b.number) { CssMath t = a; a = b; b = t; }
+            if (!b.number) a.bad = 1;
+            a.px *= b.px; a.pct *= b.px;
+        } else {
+            float d = b.px != 0.0f ? b.px : 1.0e-9f;
+            if (!b.number && b.pct == 0.0f && a.pct == 0.0f && !a.number) a.number = 1;  /* length / length */
+            a.px /= d; a.pct /= d;
+        }
+    }
+}
+
+static CssMath css_math_sum(const char** pp, int depth) {
+    CssMath a = css_math_product(pp, depth);
+    for (;;) {
+        css_math_ws(pp);
+        char op = **pp;
+        if (a.bad || (op != '+' && op != '-')) return a;
+        (*pp)++;
+        CssMath b = css_math_product(pp, depth);
+        if (b.bad) a.bad = 1;
+        a.px += op == '+' ? b.px : -b.px;
+        a.pct += op == '+' ? b.pct : -b.pct;
+        a.number = a.number && b.number;
+    }
+}
+
+/* Replaces the math functions in a value by what they come to: "12px",
+ * "0.5", "50%", or "calc(50% + 12px)".  Returns 0 when there is none. */
+static int css_resolve_math(const char* val, char* out, size_t cap) {
+    if (!strchr(val, '(')) return 0;
+    size_t o = 0;
+    int any = 0;
+    char quote = 0;
+    for (const char* p = val; *p && o + 1 < cap; ) {
+        int start = p == val || (!isalnum((unsigned char)p[-1]) && p[-1] != '-' && p[-1] != '_');
+        if (quote) { if (*p == quote) quote = 0; }
+        else if (*p == '"' || *p == '\'') quote = *p;
+        else if (start && !luna_strncasecmp(p, "url(", 4)) {
+            const char* e = strchr(p, ')');
+            while (*p && p != e && o + 1 < cap) out[o++] = *p++;
+            continue;
+        }
+        else if (start && (!luna_strncasecmp(p, "calc(", 5) || !luna_strncasecmp(p, "min(", 4) || !luna_strncasecmp(p, "max(", 4) ||
+                           !luna_strncasecmp(p, "clamp(", 6) || !luna_strncasecmp(p, "round(", 6) || !luna_strncasecmp(p, "abs(", 4) || !luna_strncasecmp(p, "-webkit-calc(", 13))) {
+            const char* q = p;
+            CssMath v = css_math_value(&q, 0);
+            if (!v.bad) {
+                int n = v.pct != 0.0f && v.px != 0.0f ? snprintf(out + o, cap - o, "calc(%.5g%% %c %.5gpx)", v.pct, v.px < 0.0f ? '-' : '+', fabsf(v.px))
+                      : v.pct != 0.0f ? snprintf(out + o, cap - o, "%.6g%%", v.pct)
+                      : snprintf(out + o, cap - o, v.number ? "%.6g" : "%.6gpx", v.px);
+                if (n < 0 || (size_t)n >= cap - o) break;
+                o += (size_t)n;
+                p = q;
+                any = 1;
+                continue;
+            }
+        }
+        out[o++] = *p++;
+    }
+    out[o] = '\0';
+    return any;
+}
+
+/* Whether a value depends on the element (em ...) or on the window size: web
+ * documents keep such declarations as text and parse them per element. */
+static int css_value_needs_element(const char* prop, const char* v) {
+    if (!strcmp(prop, "letter-spacing") || !strncmp(prop, "animation", 9) || !strncmp(prop, "transition", 10) || !strcmp(prop, "content")) return 0;
+    int font = !strcmp(prop, "font-size");
+    for (const char* p = v; *p; p++) {
+        if (*p == '"' || *p == '\'') { const char* e = strchr(p + 1, *p); if (!e) return 0; p = e; continue; }
+        if (!strncmp(p, "url(", 4)) { const char* e = strchr(p, ')'); if (!e) return 0; p = e; continue; }
+        if (*p == '#') { while (isalnum((unsigned char)p[1])) p++; continue; }
+        if (!isdigit((unsigned char)*p) || (p > v && (isalpha((unsigned char)p[-1]) || p[-1] == '_'))) continue;
+        while (isdigit((unsigned char)*p) || *p == '.') p++;
+        if (!isalpha((unsigned char)*p)) { p--; continue; }
+        size_t n = 0;
+        while (isalpha((unsigned char)p[n])) n++;
+        if (n == 2 && !strncmp(p, "em", 2)) { if (!font || strchr(v, '(')) return 1; }
+        else if (*p == 'v' || *p == 'c' || (n == 3 && p[1] == 'v') || (n == 2 && (!strncmp(p, "lh", 2) || !strncmp(p, "ex", 2)))) {
+            float px;
+            if (strncmp(p, "cm", 2) && css_unit(p, &px) == n && !(n == 2 && !strncmp(p, "ch", 2) && !strcmp(prop, "width"))) return 1;
+        }
+        p += n - 1;
+    }
+    return 0;
 }
 
 static float read_css_length(const char** pp) {
@@ -5312,8 +5814,10 @@ static void parse_length(const char* val, float* out_num, int* out_pct) {
     if (len > 0 && buf[len-1] == '%') { *out_pct = 1; buf[--len] = '\0'; }
     if (*out_pct) { sscanf(buf, "%f", out_num); *out_num /= 100.0f; return; }
     /* vw/vh map naturally to a fraction of the root (body spans the window) */
+    if (!g_luna_web_compat) {
     if (len > 2 && strcmp(buf + len - 2, "vw") == 0) { *out_pct = 1; sscanf(buf, "%f", out_num); *out_num /= 100.0f; return; }
     if (len > 2 && strcmp(buf + len - 2, "vh") == 0) { *out_pct = 1; sscanf(buf, "%f", out_num); *out_num /= 100.0f; return; }
+    }
     char* endp = NULL;
     *out_num = strtof(buf, &endp);
     *out_num = apply_css_unit(*out_num, endp);
@@ -5885,8 +6389,9 @@ static int luna_svg_intern(const char* src, size_t n) {
     return g_svg_n;
 }
 
-/* The picture for an inline <svg>: its markup with currentColor made concrete. */
-static int luna_svg_picture_path(int idx, float r, float g, float b, char* out, int max_len) {
+/* The picture for an inline <svg>: its markup with currentColor made concrete, and, where
+ * CSS gives a size (px > 0, device pixels), drawn at that size instead of being enlarged. */
+static int luna_svg_picture_path(int idx, float r, float g, float b, int pw, int ph, char* out, int max_len) {
     if (idx < 1 || idx > g_svg_n) return 0;
     const char* src = g_svg_src[idx - 1];
     char color[16];
@@ -5894,11 +6399,17 @@ static int luna_svg_picture_path(int idx, float r, float g, float b, char* out, 
              (int)(fminf(fmaxf(r, 0.f), 1.f) * 255.f + 0.5f), (int)(fminf(fmaxf(g, 0.f), 1.f) * 255.f + 0.5f),
              (int)(fminf(fmaxf(b, 0.f), 1.f) * 255.f + 0.5f));
     const char* prefix = "data:image/svg+xml;utf8,";
-    size_t cap = strlen(prefix) + strlen(src) * 2 + 8;
+    size_t cap = strlen(prefix) + strlen(src) * 2 + 64;
     char* buf = (char*)malloc(cap);
     if (!buf) return 0;
     char* w = buf;
     memcpy(w, prefix, strlen(prefix)); w += strlen(prefix);
+    const char* tag_end = strchr(src, '>');
+    const char* own = strstr(src, " width=");
+    if (pw > 0 && ph > 0 && !strncmp(src, "<svg", 4) && strstr(src, "viewBox") && !(own && own < tag_end)) {
+        w += sprintf(w, "<svg width=\"%d\" height=\"%d\"", pw, ph);
+        src += 4;
+    }
     for (const char* p = src; *p; ) {
         if (luna_strncasecmp(p, "currentColor", 12) == 0) { memcpy(w, color, 7); w += 7; p += 12; }
         else *w++ = *p++;
@@ -6132,16 +6643,43 @@ static void parse_background_shorthand(const char* val, StyleRule* rule) {
     }
 }
 
+/* A margin or padding: px, with a percentage left in *pct. */
+static float css_edge(const char* v, float* pct) {
+    float n = 0.0f, off = 0.0f;
+    int is_pct = 0;
+    *pct = 0.0f;
+    if (!strchr(v, '%')) return parse_float_val(v);
+    parse_length_calc(v, &n, &is_pct, &off);
+    if (!is_pct) return n;
+    *pct = n;
+    return off;
+}
+
+/* The next whitespace-separated component, functions kept whole. */
+static char* css_next_component(char** pp) {
+    char* p = *pp;
+    while (isspace((unsigned char)*p)) p++;
+    if (!*p) { *pp = p; return NULL; }
+    char* st = p;
+    for (int depth = 0; *p && (depth || !isspace((unsigned char)*p)); p++) depth += *p == '(' ? 1 : *p == ')' ? -1 : 0;
+    if (*p) *p++ = '\0';
+    *pp = p;
+    return st;
+}
+
 static void parse_padding_shorthand(const char* val, StyleRule* rule) {
     float vals[4] = {0, 0, 0, 0};
     char buf[128];
     strncpy(buf, val, sizeof(buf) - 1);
     buf[sizeof(buf) - 1] = '\0';
     int count = 0;
-    char* tok = strtok(buf, " \t");
+    char* rest = buf;
+    float pcts[4] = {0, 0, 0, 0};
+    char* tok = css_next_component(&rest);
     while (tok && count < 4) {
-        vals[count++] = parse_float_val(tok);
-        tok = strtok(NULL, " \t");
+        vals[count] = css_edge(tok, &pcts[count]);
+        count++;
+        tok = css_next_component(&rest);
     }
     rule->has_padding = 1;
     rule->has_pad_t = rule->has_pad_r = rule->has_pad_b = rule->has_pad_l = 1;
@@ -6160,6 +6698,8 @@ static void parse_padding_shorthand(const char* val, StyleRule* rule) {
         rule->pad_b = vals[2]; rule->pad_l = vals[3];
     }
     rule->padding = rule->pad_t;
+    static const int from[4][4] = { {0,0,0,0}, {0,1,0,1}, {0,1,2,1}, {0,1,2,3} };
+    for (int i = 0; i < 4 && count; i++) rule->edge_pct[4 + i] = pcts[from[count - 1][i]];
 }
 
 static void parse_margin_shorthand(const char* val, StyleRule* rule) {
@@ -6169,12 +6709,14 @@ static void parse_margin_shorthand(const char* val, StyleRule* rule) {
     strncpy(buf, val, sizeof(buf) - 1);
     buf[sizeof(buf) - 1] = '\0';
     int count = 0;
-    char* tok = strtok(buf, " \t");
+    char* rest = buf;
+    float pcts[4] = {0, 0, 0, 0};
+    char* tok = css_next_component(&rest);
     while (tok && count < 4) {
         autos[count] = strcmp(tok, "auto") == 0;
-        vals[count] = autos[count] ? 0.0f : parse_float_val(tok);
+        vals[count] = autos[count] ? 0.0f : css_edge(tok, &pcts[count]);
         count++;
-        tok = strtok(NULL, " \t");
+        tok = css_next_component(&rest);
     }
     /* top right bottom left, expanded like the lengths below */
     static const int side[4][4] = { {0,0,0,0}, {0,1,0,1}, {0,1,2,1}, {0,1,2,3} };
@@ -6203,6 +6745,8 @@ static void parse_margin_shorthand(const char* val, StyleRule* rule) {
         rule->margin_bottom = vals[2];
         rule->margin_left = vals[3];
     }
+    static const int from[4][4] = { {0,0,0,0}, {0,1,0,1}, {0,1,2,1}, {0,1,2,3} };
+    for (int i = 0; i < 4 && count; i++) rule->edge_pct[0 + i] = pcts[from[count - 1][i]];
 }
 
 static void parse_scroll_margin_shorthand(const char* val, StyleRule* rule) {
@@ -6283,11 +6827,14 @@ static const char* parse_translate_argument(const char* p, float* number, int* p
 
 /* A width bounded by both its containing block and an absolute length. */
 static void parse_css_width(const char* value, StyleRule* rule) {
+    if (g_luna_web_compat && isalpha((unsigned char)*value) && strchr(value, '(') && strncmp(value, "calc(", 5) &&
+        strncmp(value, "min(", 4) && strncmp(value, "max(", 4) && strncmp(value, "clamp(", 6)) return;     /* not understood: ignored */
     rule->has_width = 1;
     rule->width_ch = rule->width_has_cap = rule->pct_w = 0;
     rule->raw_w_off = 0.0f;
     rule->width_auto = !strcmp(value, "auto") || !strcmp(value, "fit-content") ||
                        !strcmp(value, "min-content") || !strcmp(value, "max-content");
+    rule->width_fit = rule->width_auto && strcmp(value, "auto");
     if (rule->width_auto) return;
     char* end;
     float number = strtof(value, &end);
@@ -6396,23 +6943,35 @@ static int parse_flex_direction(const char* val) {
     return FLEX_DIR_ROW;
 }
 
+static const char* const g_display_names[] = { "", "none", "block", "inline", "inline-block", "flex", "inline-flex", "grid",
+    "inline-grid", "contents", "list-item", "table", "inline-table", "table-row", "table-cell", "table-row-group",
+    "table-header-group", "table-footer-group", "table-column", "table-column-group", "table-caption", "flow-root", "-webkit-box" };
+static int display_keyword(const char* val) {
+    for (int i = 1; i < (int)(sizeof g_display_names / sizeof *g_display_names); i++)
+        if (!strcmp(val, g_display_names[i])) return i;
+    return 0;
+}
+
 static int parse_justify_content(const char* val) {
     if (strstr(val, "center"))        return FLEX_JUSTIFY_CENTER;
     if (strstr(val, "flex-end") || strstr(val, "end")) return FLEX_JUSTIFY_END;
     if (strstr(val, "space-between")) return FLEX_JUSTIFY_SPACE_BETWEEN;
+    if (strstr(val, "space-around")) return FLEX_JUSTIFY_SPACE_AROUND;
+    if (strstr(val, "space-evenly")) return FLEX_JUSTIFY_SPACE_EVENLY;
     return FLEX_JUSTIFY_START;
 }
 
 static int parse_align_items(const char* val) {
     if (strstr(val, "center"))        return FLEX_ALIGN_CENTER;
     if (strstr(val, "flex-end") || strstr(val, "end")) return FLEX_ALIGN_END;
-    if (strstr(val, "stretch"))       return FLEX_ALIGN_STRETCH;
+    if (strstr(val, "stretch") || strstr(val, "normal")) return FLEX_ALIGN_STRETCH;
     return FLEX_ALIGN_START;
 }
 
 static int parse_align_content(const char* val) {
     if (strstr(val, "space-between")) return FLEX_ALIGN_SPACE_BETWEEN;
     if (strstr(val, "space-around"))  return FLEX_ALIGN_SPACE_AROUND;
+    if (strstr(val, "space-evenly"))  return FLEX_ALIGN_SPACE_EVENLY;
     return parse_align_items(val);
 }
 
@@ -6426,7 +6985,7 @@ static int parse_grid_auto_flow(const char* val) {
 static int parse_overflow(const char* val) {
     if (strstr(val, "scroll")) return OVERFLOW_SCROLL;
     if (strstr(val, "auto")) return OVERFLOW_AUTO;
-    if (strstr(val, "hidden")) return OVERFLOW_HIDDEN;
+    if (strstr(val, "hidden") || strstr(val, "clip")) return OVERFLOW_HIDDEN;
     return OVERFLOW_VISIBLE;
 }
 
@@ -6475,8 +7034,16 @@ static int parse_align_self(const char* val) {
     return parse_align_items(val);
 }
 
+static void set_flex_basis(StyleRule* rule, const char* val) {
+    size_t n = strlen(val);
+    rule->flex_basis_auto = !strcmp(val, "auto") || strstr(val, "content") != NULL;
+    rule->flex_basis_pct = !rule->flex_basis_auto && n && val[n - 1] == '%';
+    rule->flex_basis = rule->flex_basis_auto ? 0.0f : rule->flex_basis_pct ? (float)atof(val) / 100.0f : parse_float_val(val);
+    if (rule->flex_basis_pct && rule->flex_basis == 0.0f) rule->flex_basis_pct = 0;
+}
+
 static int parse_flex_wrap(const char* val) {
-    if (strstr(val, "wrap")) return FLEX_WRAP_WRAP;
+    if (strstr(val, "wrap") && !strstr(val, "nowrap")) return FLEX_WRAP_WRAP;
     return FLEX_WRAP_NOWRAP;
 }
 
@@ -6485,29 +7052,48 @@ static int parse_box_sizing(const char* val) {
     return BOX_CONTENT;
 }
 
-static int g_grid_tracks_are_columns = 0;
+/* repeat(auto-fill | auto-fit, ...): the tracks [at, at + n) of the list. */
+static int g_grid_rep_at, g_grid_rep_n, g_grid_rep_fit;
 
 static void parse_one_grid_track(const char* tok, float* size, int* type, float* min_px) {
+    size_t n = strlen(tok);
     *type = GRID_TRACK_PX;
     *min_px = 0.0f;
-    if (g_grid_tracks_are_columns && (!strcmp(tok, "min-content") || !strcmp(tok, "max-content"))) {
-        *type = tok[1] == 'i' ? GRID_TRACK_MIN_CONTENT : GRID_TRACK_MAX_CONTENT;
-        *size = 0.0f;
-    } else if (strncmp(tok, "minmax(", 7) == 0) {
-        *type = GRID_TRACK_MINMAX;
-        const char* mp = tok + 7;
-        *min_px = parse_float_val(mp);
-        const char* comma = strchr(mp, ',');
-        const char* max = comma ? comma + 1 : "";
+    *size = 0.0f;
+    if (!strcmp(tok, "auto")) *type = GRID_TRACK_AUTO;
+    else if (!strcmp(tok, "min-content")) *type = GRID_TRACK_MIN_CONTENT;
+    else if (!strcmp(tok, "max-content")) *type = GRID_TRACK_MAX_CONTENT;
+    else if (!strncmp(tok, "fit-content(", 12)) { *type = GRID_TRACK_FIT; *size = strchr(tok, '%') ? 1.0e7f : parse_float_val(tok + 12); }
+    else if (strncmp(tok, "minmax(", 7) == 0) {
+        /* the comma between the two, not one inside min()/calc() */
+        const char* comma = tok + 7;
+        for (int depth = 0; *comma && (depth || *comma != ','); comma++) depth += *comma == '(' ? 1 : *comma == ')' ? -1 : 0;
+        const char* max = *comma ? comma + 1 : "auto";
         while (isspace((unsigned char)*max)) max++;
-        if (g_grid_tracks_are_columns && !strncmp(max, "auto", 4)) *type = GRID_TRACK_MINMAX_AUTO;
-        *size = comma ? parse_float_val(comma + 1) : 1.0f;
-    } else if (strstr(tok, "fr")) {
+        char lo[96];
+        snprintf(lo, sizeof lo, "%.*s", (int)(comma - (tok + 7)), tok + 7);
+        const char* l = lo;
+        while (isspace((unsigned char)*l)) l++;
+        int content = !strncmp(l, "auto", 4) || !strncmp(l, "min-content", 11) || !strncmp(l, "max-content", 11);
+        float lo_px = content ? -1.0f : strchr(l, '%') ? 0.0f : parse_float_val(l);
+        char hi[96];
+        snprintf(hi, sizeof hi, "%s", max);
+        size_t hn = strlen(hi);
+        if (hn && hi[hn - 1] == ')' && !strchr(hi, '(')) hi[--hn] = '\0';
+        while (hn && isspace((unsigned char)hi[hn - 1])) hi[--hn] = '\0';
+        if (hn > 2 && !strcmp(hi + hn - 2, "fr")) { *type = content ? GRID_TRACK_FR : GRID_TRACK_MINMAX; *size = parse_float_val(hi); }
+        else if (!strncmp(hi, "auto", 4) || !strncmp(hi, "max-content", 11)) *type = content ? GRID_TRACK_AUTO : GRID_TRACK_MINMAX_AUTO;
+        else if (!strncmp(hi, "min-content", 11)) *type = GRID_TRACK_MIN_CONTENT;
+        else if (hn && hi[hn - 1] == '%') { *type = GRID_TRACK_MINMAX; *size = 1.0f; }
+        else { *type = GRID_TRACK_MINMAX_PX; *size = parse_float_val(hi); }
+        *min_px = *type == GRID_TRACK_MINMAX_PX ? lo_px : fmaxf(lo_px, 0.0f);
+    } else if (n > 2 && !strcmp(tok + n - 2, "fr")) {
         *type = GRID_TRACK_FR;
         *size = parse_float_val(tok);
-    } else {
-        *size = parse_float_val(tok);
-    }
+    } else if (n > 1 && tok[n - 1] == '%') {
+        *type = GRID_TRACK_PCT;
+        *size = (float)atof(tok) / 100.0f;
+    } else *size = parse_float_val(tok);
 }
 
 static void parse_grid_tracks_depth(const char* val, float* sizes, int* types,
@@ -6530,6 +7116,9 @@ static void parse_grid_tracks_depth(const char* val, float* sizes, int* types,
             char* end;
             long repeat = strtol(start + 7, &end, 10);
             while (isspace((unsigned char)*end)) end++;
+            int fill = 0;
+            if (end == start + 7 && !strncmp(end, "auto-fi", 7)) { fill = end[7] == 't' ? 2 : 1; end += 8; repeat = 1; }
+            while (isspace((unsigned char)*end)) end++;
             if (end == start + 7 || *end != ',' || repeat < 1) continue;
             if (repeat > MAX_GRID_TRACKS) repeat = MAX_GRID_TRACKS;
             const char* inner = end + 1;
@@ -6541,6 +7130,7 @@ static void parse_grid_tracks_depth(const char* val, float* sizes, int* types,
             int sub_types[MAX_GRID_TRACKS], sub_count;
             parse_grid_tracks_depth(text, sub_sizes, sub_types, sub_mins, &sub_count, recursion + 1);
             free(text);
+            if (fill && !recursion) { g_grid_rep_at = *count; g_grid_rep_n = sub_count; g_grid_rep_fit = fill == 2; }
             for (long r = 0; r < repeat && *count < MAX_GRID_TRACKS; r++)
                 for (int t = 0; t < sub_count && *count < MAX_GRID_TRACKS; t++) {
                     sizes[*count] = sub_sizes[t]; types[*count] = sub_types[t];
@@ -6549,17 +7139,16 @@ static void parse_grid_tracks_depth(const char* val, float* sizes, int* types,
             continue;
         }
         char tok[128];
-        if (len >= sizeof(tok)) continue;
+        if (len >= sizeof(tok) || *start == '[') continue;      /* [line names] */
         memcpy(tok, start, len); tok[len] = '\0';
         trim_whitespace(tok);
         parse_one_grid_track(tok, &sizes[*count], &types[*count], &mins[*count]);
-        if (g_grid_tracks_are_columns && strcmp(tok, "auto") == 0) {
-            types[*count] = GRID_TRACK_MINMAX; sizes[*count] = 1.0f; mins[*count] = 0.0f;
-        }
         (*count)++;
     }
 }
 static void parse_grid_tracks(const char* val, float* sizes, int* types, float* mins, int* count) {
+    g_grid_rep_at = g_grid_rep_n = g_grid_rep_fit = 0;
+    if (!strcmp(val, "none")) { *count = 0; return; }
     parse_grid_tracks_depth(val, sizes, types, mins, count, 0);
 }
 
@@ -6642,34 +7231,32 @@ static int grid_area_lookup(LunaElement* cont, const char* name, int* gc, int* g
     return 0;
 }
 
+/* "<start> [/ <end>]".  Returns the 0-based start line, -1 for auto and
+ * -k - 1 for the line -k; *span_out < 0 is an end line counted from the end. */
 static int parse_grid_line_val(const char* val, int* span_out) {
     char buf[128];
     snprintf(buf, sizeof(buf), "%s", val);
-    trim_whitespace(buf);
-    *span_out = 1;
     char* slash = strchr(buf, '/');
     if (slash) *slash++ = '\0';
-    trim_whitespace(buf);
-    int line = -1;
-    if (!strncmp(buf, "span ", 5)) {
-        *span_out = atoi(buf + 5);
-        line = -2;
-    } else if (strcmp(buf, "auto")) {
-        int n = atoi(buf);
-        if (n > 0) line = n - 1;
+    int v[2] = { 0, 0 }, span = 1;
+    for (int i = 0; i < 2; i++) {
+        char* t = i ? slash : buf;
+        if (!t) continue;
+        while (isspace((unsigned char)*t)) t++;
+        if (!strncmp(t, "span", 4)) { int n = atoi(t + 4); if (n > 0) span = n; }
+        else v[i] = atoi(t);
     }
-    if (slash) {
-        trim_whitespace(slash);
-        if (!strncmp(slash, "span ", 5)) *span_out = atoi(slash + 5);
-        else if (line >= 0) {
-            int end = atoi(slash);
-            if (end > line + 1) *span_out = end - line - 1;
-        }
-    }
-    if (*span_out < 1) *span_out = 1;
-    if (*span_out > MAX_GRID_TRACKS) *span_out = MAX_GRID_TRACKS;
-    if (line < 0 && *span_out > 1) return -2;
-    return line;
+    if (span > 1000) span = 1000;
+    *span_out = span;
+    if (v[0] && v[1]) {
+        if (v[0] > 0 && v[1] > 0) {
+            if (v[1] < v[0]) { int t = v[0]; v[0] = v[1]; v[1] = t; }
+            if (v[1] > v[0]) *span_out = v[1] - v[0];
+        } else if (v[1] < 0 && v[0] > 0) *span_out = v[1];
+        else if (v[1] < 0 && v[1] > v[0]) *span_out = v[1] - v[0];
+    } else if (v[1] > 0) v[0] = v[1] - span > 0 ? v[1] - span : 1;
+    else if (v[1] < 0) v[0] = v[1] - span;
+    return v[0] > 0 ? v[0] - 1 : v[0] < 0 ? v[0] - 1 : -1;
 }
 
 static int parse_cursor_type(const char* val) {
@@ -6945,7 +7532,9 @@ static void apply_element_inline_style(LunaElement* e, int* am) {
     css_var_subst(e, st, strlen(st), buf, cap, 0, &missing);
     parse_declarations(buf, &rule);
     free(buf);
-    apply_style_rule(e, &rule, am);
+    if (am) apply_style_rule(e, &rule, am);
+    else if (rule.has_font_size) e->font_size = rule.font_size_rel ? g_em_parent_px * rule.font_size : rule.font_size;
+    else if (rule.inherit & LUNA_INHERIT_SIZE) e->font_size = g_em_parent_px;
     rule_bg_layers_release(rule.bg_layers);
     /* whether boxes move is for the caller's before/after comparison
      * (restyle_element_checked); a repaint-only style="" costs no layout */
@@ -7181,126 +7770,56 @@ int is_rendered(int idx) {
 // CSS selector parsing
 // ============================================================
 
-void parse_simple_selector(const char* sel_in, SimpleSelector* out) {
-    memset(out, 0, sizeof(SimpleSelector));
-    const char* p = sel_in;
-    while (*p) {
-        if (*p == '.' || *p == '#') {
-            char kind = *p; p++;
-            char token[64] = {0}; int ti = 0;
-            while (*p && *p != '.' && *p != '#' && ti < 63) token[ti++] = *p++;
-            token[ti] = 0;
-            if (kind == '.') {
-                if (out->sel_class_count < MAX_SEL_CLASSES) {
-                    snprintf(out->sel_classes[out->sel_class_count], sizeof(out->sel_classes[0]), "%s", token);
-                    out->sel_class_count++;
-                }
-            } else {
-                snprintf(out->sel_id, sizeof(out->sel_id), "%s", token);
-            }
-        } else {
-            char token[32] = {0}; int ti = 0;
-            while (*p && *p != '.' && *p != '#' && ti < 31) token[ti++] = *p++;
-            token[ti] = 0;
-            if (strcmp(token, "*") == 0) out->is_universal = 1;
-            else if (strlen(token) > 0) snprintf(out->sel_type, sizeof(out->sel_type), "%s", token);
-        }
-    }
+/* Text runs, generated boxes and scrollbars are not siblings to selectors. */
+static int element_is_sibling(const LunaElement* e) {
+    return !e->luna_internal && !e->anon_text && !e->generated_pseudo;
 }
 
-/* 1-based position of e among its non-internal siblings (same parent). */
-/* 1-based position among, and number of, the non-internal siblings.  One pass
- * over the document fills the table for every element; it is reused until the
- * tree changes, so restyling N elements costs O(N), not O(N^2). */
-static int* g_sib_pos;
-static int* g_sib_cnt;
-static int g_sib_cap, g_sib_n = -1;
-static unsigned g_sib_ver;
-
-static void element_sibling_info(const LunaElement* e, int* out_pos, int* out_count) {
-    int self = (int)(e - elements);
-    if (g_sib_n != elem_count || g_sib_ver != g_dom_struct_ver) {
-        if (elem_count + 1 > g_sib_cap) {
-            int cap = (elem_count + 1) * 2;
-            int* a = (int*)realloc(g_sib_pos, sizeof(int) * (size_t)cap);
-            if (a) g_sib_pos = a;
-            int* b = (int*)realloc(g_sib_cnt, sizeof(int) * (size_t)cap);
-            if (b) g_sib_cnt = b;
-            if (!a || !b) { g_sib_n = -1; goto slow; }
-            g_sib_cap = cap;
-        }
-        /* g_sib_cnt[i] counts the children of element i (the last slot: roots). */
-        memset(g_sib_cnt, 0, sizeof(int) * (size_t)(elem_count + 1));
-        for (int i = 0; i < elem_count; i++) {
-            int p = elements[i].parent_idx;
-            if (p < 0 || p >= elem_count) p = elem_count;
-            g_sib_pos[i] = elements[i].luna_internal ? 0 : ++g_sib_cnt[p];
-        }
-        g_sib_n = elem_count;
-        g_sib_ver = g_dom_struct_ver;
-    }
-    if (self >= 0 && self < elem_count) {
-        int p = e->parent_idx;
-        if (p < 0 || p >= elem_count) p = elem_count;
-        *out_pos = g_sib_pos[self];
-        *out_count = g_sib_cnt[p];
-        return;
-    }
-slow:;
-    int parent = e->parent_idx;
-    int pos = 0, count = 0;
-    for (int i = 0; i < elem_count; i++) {
-        if (elements[i].parent_idx != parent || elements[i].luna_internal) continue;
-        count++;
-        if (i == self) pos = count;
-    }
-    *out_pos = pos;
-    *out_count = count;
-}
-
-/* First-child / next-sibling lists, rebuilt when the tree changes: container
- * layout walks a node's children instead of scanning the whole document.
- * Children keep document (ascending index) order. */
+/* First-child / next-sibling lists and sibling positions, for every element.
+ * Container layout walks a node's children instead of scanning the document,
+ * and structural selectors read their position.  Children keep document
+ * (ascending index) order.  Elements appended by the parser extend the
+ * tables; any other change of the tree (g_dom_struct_ver) rebuilds them. */
 static int* g_kid_first;
 static int* g_kid_next;
-static int* g_kid_prev;
+static int* g_kid_prev;             /* previous sibling a selector can see */
+static int* g_kid_last;
+static int* g_kid_vis;              /* last child a selector can see */
+static int* g_sib_pos;              /* 1-based, 0: not a sibling */
+static int* g_sib_cnt;              /* the children of an element */
+static int g_root_last = -1, g_root_vis = -1, g_root_cnt;
 static int g_kid_cap, g_kid_n = -1;
 static unsigned g_kid_ver;
 
 static void luna_kids_sync(void) {
     if (g_kid_n == elem_count && g_kid_ver == g_dom_struct_ver) return;
+    int from = g_kid_n >= 0 && g_kid_n < elem_count && g_kid_ver == g_dom_struct_ver ? g_kid_n : 0;
     if (elem_count + 1 > g_kid_cap) {
         int cap = (elem_count + 1) * 2;
-        int* a = (int*)realloc(g_kid_first, sizeof(int) * (size_t)cap);
-        if (a) g_kid_first = a;
-        int* b = (int*)realloc(g_kid_next, sizeof(int) * (size_t)cap);
-        if (b) g_kid_next = b;
-        int* prev = (int*)realloc(g_kid_prev, sizeof(int) * (size_t)cap);
-        if (!a || !b || !prev) abort();
-        g_kid_prev = prev;
+        int** t[] = { &g_kid_first, &g_kid_next, &g_kid_prev, &g_kid_last, &g_kid_vis, &g_sib_pos, &g_sib_cnt };
+        for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
+            int* g = (int*)realloc(*t[i], sizeof(int) * (size_t)cap);
+            if (!g) abort();
+            *t[i] = g;
+        }
         g_kid_cap = cap;
     }
-    for (int i = 0; i < elem_count; i++) g_kid_first[i] = -1;
-    for (int i = elem_count - 1; i >= 0; i--) {
+    if (!from) { g_root_last = g_root_vis = -1; g_root_cnt = 0; }
+    for (int i = from; i < elem_count; i++) {
+        g_kid_first[i] = g_kid_last[i] = g_kid_vis[i] = g_kid_next[i] = -1;
+        g_sib_cnt[i] = 0;
+    }
+    for (int i = from; i < elem_count; i++) {
         int p = elements[i].parent_idx;
-        g_kid_next[i] = -1;
-        if (p < 0 || p >= elem_count) continue;
-        g_kid_next[i] = g_kid_first[p];
-        g_kid_first[p] = i;
-    }
-    int prev_root = -1;
-    for (int i = 0; i < elem_count; i++) {
-        g_kid_prev[i] = -1;
-        if (elements[i].parent_idx != -1) continue;
-        g_kid_prev[i] = prev_root;
-        if (!elements[i].luna_internal) prev_root = i;
-    }
-    for (int i = 0; i < elem_count; i++) {
-        int prev = -1;
-        for (int c = g_kid_first[i]; c != -1; c = g_kid_next[c]) {
-            g_kid_prev[c] = prev;
-            if (!elements[c].luna_internal) prev = c;
-        }
+        if (p < 0 || p >= elem_count) p = -1;
+        int* last = p < 0 ? &g_root_last : &g_kid_last[p];
+        int* vis = p < 0 ? &g_root_vis : &g_kid_vis[p];
+        int* cnt = p < 0 ? &g_root_cnt : &g_sib_cnt[p];
+        if (p >= 0) { if (*last >= 0) g_kid_next[*last] = i; else g_kid_first[p] = i; }
+        *last = i;
+        g_kid_prev[i] = *vis;
+        g_sib_pos[i] = 0;
+        if (element_is_sibling(&elements[i])) { *vis = i; g_sib_pos[i] = ++*cnt; }
     }
     g_kid_n = elem_count;
     g_kid_ver = g_dom_struct_ver;
@@ -7310,19 +7829,55 @@ static int luna_first_kid(int idx) {
     luna_kids_sync();
     return idx >= 0 && idx < elem_count ? g_kid_first[idx] : -1;
 }
+/* The boxes laid out in a container: its children, and those of a
+ * display:contents child in its place. */
+static int g_has_contents;
+static int luna_box_enter(int c) {
+    while (c != -1 && elements[c].display_contents && !elements[c].display_none && g_kid_first[c] != -1) c = g_kid_first[c];
+    return c;
+}
+static int luna_box_first(int idx) {
+    int c = luna_first_kid(idx);
+    return g_has_contents ? luna_box_enter(c) : c;
+}
+static int luna_box_next(int c, int container) {
+    if (!g_has_contents) return g_kid_next[c];
+    while (g_kid_next[c] == -1) {
+        c = elements[c].parent_idx;
+        if (c == container || c < 0) return -1;
+    }
+    return luna_box_enter(g_kid_next[c]);
+}
+#define LUNA_FOR_BOXES(c, container) for (int c = luna_box_first(container); c != -1; c = luna_box_next(c, container))
+/* Whether a child of a visible container is. */
+static int box_shown(const LunaElement* e) { return !e->display_none && !e->dom_detached; }
+
 #define LUNA_FOR_KIDS(c, parent) for (int c = luna_first_kid(parent); c != -1; c = g_kid_next[c])
 
-/* Nearest preceding non-internal sibling of idx, or -1. */
+/* 1-based position among, and number of, the siblings a selector sees. */
+static void element_sibling_info(const LunaElement* e, int* out_pos, int* out_count) {
+    int self = (int)(e - elements), p = e->parent_idx;
+    luna_kids_sync();
+    int cnt = p >= 0 && p < elem_count ? g_sib_cnt[p] : g_root_cnt;
+    if (self < elem_count) { *out_pos = g_sib_pos[self]; *out_count = cnt; }
+    else *out_pos = *out_count = cnt + 1;    /* the parser styles its next element before counting it */
+}
+
+/* Nearest preceding sibling of idx a selector can see, or -1. */
 static int element_prev_sibling(int idx) {
-    if (idx < elem_count) {
-        luna_kids_sync();
-        return g_kid_prev[idx];
-    }
-    /* The HTML parser styles its next element before counting it. */
-    int parent = elements[idx].parent_idx;
-    for (int i = idx - 1; i >= 0; i--)
-        if (elements[i].parent_idx == parent && !elements[i].luna_internal) return i;
-    return -1;
+    luna_kids_sync();
+    if (idx < elem_count) return g_kid_prev[idx];
+    int p = elements[idx].parent_idx;
+    return p >= 0 && p < elem_count ? g_kid_vis[p] : g_root_vis;
+}
+
+/* Nearest following one. */
+static int element_next_sibling(int idx) {
+    luna_kids_sync();
+    if (idx < 0 || idx >= elem_count) return -1;
+    int n = g_kid_next[idx];
+    while (n != -1 && !element_is_sibling(&elements[n])) n = g_kid_next[n];
+    return n;
 }
 
 static int element_contains_focus(int idx);
@@ -7332,13 +7887,6 @@ static int element_contains_focus(int idx);
  * and as a target they select the root itself, as :root does. */
 static int is_document_root(const LunaElement* e) {
     return e->parent_idx == -1 && strcmp(e->type, "body") == 0;
-}
-
-static int html_compound(const SimpleSelector* s) {
-    return strcmp(s->sel_type, "html") == 0 && !s->sel_id[0] && !s->sel_class_count &&
-           !s->is_first_child && !s->is_last_child && !s->has_nth && !s->not_count &&
-           !s->nthx_count && !s->pflags && !s->has_count && !s->is_hover && !s->is_active && !s->is_focus && !s->is_focus_visible &&
-           !s->is_focus_within && !s->unsupported_pseudo && !s->attr_count;
 }
 
 /* [a~=w]: w is one of the whitespace-separated words of v. */
@@ -7399,7 +7947,7 @@ static int element_type_table(void) {
         for (int j = 0; j < n; j++) {
             int i = pass ? n - 1 - j : j;
             const LunaElement* e = &elements[i];
-            if (e->luna_internal) { out[i] = 0; continue; }
+            if (!element_is_sibling(e)) { out[i] = 0; continue; }
             int par = e->parent_idx < 0 || e->parent_idx >= n ? -1 : e->parent_idx;
             uint32_t h = 2166136261u ^ (uint32_t)(par + 1) * 2654435761u;
             for (const char* t = e->type; *t; t++) h = (h ^ (unsigned char)*t) * 16777619u;
@@ -7424,7 +7972,7 @@ static int element_type_table(void) {
  * over all siblings or only those of its type. */
 static void element_type_pos(const LunaElement* e, int of_type, int* from_start, int* from_end) {
     int self = (int)(e - elements), pos = 0, total = 0;
-    if (self >= 0 && self < elem_count && !e->luna_internal) {
+    if (self >= 0 && self < elem_count && element_is_sibling(e)) {
         if (!of_type) {
             element_sibling_info(e, &pos, &total);
             *from_start = pos;
@@ -7440,13 +7988,13 @@ static void element_type_pos(const LunaElement* e, int of_type, int* from_start,
     int parent = e->parent_idx;
     if (parent >= 0 && parent < elem_count) {
         LUNA_FOR_KIDS(c, parent) {
-            if (elements[c].luna_internal || (of_type && strcmp(elements[c].type, e->type))) continue;
+            if (!element_is_sibling(&elements[c]) || (of_type && strcmp(elements[c].type, e->type))) continue;
             total++;
             if (c == self) pos = total;
         }
     } else {
         for (int c = 0; c < elem_count; c++) {
-            if (elements[c].parent_idx >= 0 || elements[c].luna_internal || (of_type && strcmp(elements[c].type, e->type))) continue;
+            if (elements[c].parent_idx >= 0 || !element_is_sibling(&elements[c]) || (of_type && strcmp(elements[c].type, e->type))) continue;
             total++;
             if (c == self) pos = total;
         }
@@ -7490,14 +8038,14 @@ static int pseudo_flags_match(unsigned f, const LunaElement* e) {
         if ((f & LUNA_PS_ENABLED) && disabled) return 0;
     }
     if (f & LUNA_PS_EMPTY) {
-        if (e->text[0] || luna_first_kid((int)(e - elements)) != -1) return 0;
+        if (e->text[0]) return 0;
+        LUNA_FOR_KIDS(c, (int)(e - elements))
+            if (!elements[c].luna_internal && !elements[c].generated_pseudo) return 0;
     }
     return 1;
 }
 
-static int has_compound_matches(const LunaElement* c, const HasSelT* h);
-
-/* :has(): does some element in the relation to idx match the simple selector? */
+/* Whether a changed element is one a :has() looks for (dom_attr_affects_has). */
 static int has_compound_matches(const LunaElement* c, const HasSelT* h) {
     if (c->luna_internal || c->generated_pseudo) return 0;
     if (h->type[0] && strcmp(h->type, "*") && strcasecmp(h->type, c->type)) return 0;
@@ -7507,68 +8055,99 @@ static int has_compound_matches(const LunaElement* c, const HasSelT* h) {
     return 1;
 }
 
-static int has_descendant(int idx, const HasSelT* h, int depth) {
-    if (depth > 64) return 0;
-    LUNA_FOR_KIDS(c, idx) {
-        if (has_compound_matches(&elements[c], h)) return 1;
-        if (has_descendant(c, h, depth + 1)) return 1;
+static int selector_compound_matches(const SimpleSelector* s, const LunaElement* e);
+
+/* Matches an[a..] above or before node; is_anchor is the :has() element. */
+static int g_has_anchor = -1;
+static int g_selector_scope = -1;
+static LunaPseudoFn g_selector_host;
+static int sel_chain_up(const SimpleSelector* an, int n, int a, int node) {
+    if (a >= n) return 1;
+    const SimpleSelector* s = &an[a];
+    switch (s->rel) {
+    case LUNA_REL_ADJ: {
+        int p = element_prev_sibling(node);
+        return p != -1 && selector_compound_matches(s, &elements[p]) && sel_chain_up(an, n, a + 1, p);
+    }
+    case LUNA_REL_SIB:
+        for (int p = element_prev_sibling(node); p != -1; p = element_prev_sibling(p))
+            if (selector_compound_matches(s, &elements[p]) && sel_chain_up(an, n, a + 1, p)) return 1;
+        return 0;
+    default:
+        for (int p = elements[node].parent_idx; p != -1; p = elements[p].parent_idx) {
+            if (selector_compound_matches(s, &elements[p]) && sel_chain_up(an, n, a + 1, p)) return 1;
+            if (s->rel == LUNA_REL_CHILD) return 0;
+        }
+        return a + 1 >= n && selector_compound_matches(s, &g_html);
+    }
+}
+
+static int sel_chain_matches(const SelChain* c, int node) {
+    return selector_compound_matches(c->target, &elements[node]) &&
+           sel_chain_up(c->ancestors, c->ancestor_count, 0, node);
+}
+
+static int has_in_subtree(const SelChain* c, int idx, int depth) {
+    if (depth > 256) return 0;
+    LUNA_FOR_KIDS(k, idx) {
+        if (!element_is_sibling(&elements[k])) continue;
+        if (sel_chain_matches(c, k) || has_in_subtree(c, k, depth + 1)) return 1;
     }
     return 0;
 }
 
-static int has_selector_matches(int idx, const HasSelT* h) {
-    luna_kids_sync();
-    switch (h->rel) {
-    case LUNA_REL_CHILD:
-        LUNA_FOR_KIDS(c, idx) if (has_compound_matches(&elements[c], h)) return 1;
-        return 0;
-    case LUNA_REL_ADJ: {
-        for (int n = idx >= 0 && idx < elem_count ? g_kid_next[idx] : -1; n != -1; n = g_kid_next[n])
-            if (!elements[n].luna_internal) return has_compound_matches(&elements[n], h);
+static int has_chain_matches(const SelChain* c, int idx) {
+    if (c->lead == LUNA_REL_CHILD && c->ancestor_count == 1) {
+        LUNA_FOR_KIDS(k, idx) if (element_is_sibling(&elements[k]) && selector_compound_matches(c->target, &elements[k])) return 1;
         return 0;
     }
-    case LUNA_REL_SIB:
-        for (int n = idx >= 0 && idx < elem_count ? g_kid_next[idx] : -1; n != -1; n = g_kid_next[n])
-            if (has_compound_matches(&elements[n], h)) return 1;
-        return 0;
-    default:
-        return has_descendant(idx, h, 0);
+    if (c->lead == LUNA_REL_DESC || c->lead == LUNA_REL_CHILD) return has_in_subtree(c, idx, 0);
+    for (int n = element_next_sibling(idx); n != -1; n = element_next_sibling(n)) {
+        if (sel_chain_matches(c, n)) return 1;
+        if (c->ancestor_count > 1 && has_in_subtree(c, n, 0)) return 1;
+        if (c->lead == LUNA_REL_ADJ && c->ancestor_count == 1) return 0;
     }
+    return 0;
 }
 
-
-int simple_selector_matches(SimpleSelector* s, LunaElement* e) {
-    /* cheapest rejections first: the class bloom, then a first character */
-    if (s->sel_class_count) {
-        if (!s->sel_class_mask_ready) {
-            uint64_t m = 0;
-            for (int i = 0; i < s->sel_class_count; i++) m |= class_bit(s->sel_classes[i], strlen(s->sel_classes[i]));
-            s->sel_class_mask = m;
-            s->sel_class_mask_ready = 1;
-        }
-        if (s->sel_class_mask & ~e->class_bloom) return 0;
+static int sub_selectors_match(const SimpleSelector* s, int idx) {
+    for (int i = 0; i < s->sub_count; i++) {
+        const LunaSubSel* sub = &s->subs[i];
+        int hit = 0, saved = g_has_anchor;
+        if (sub->has) g_has_anchor = idx;
+        for (int k = 0; k < sub->count && !hit; k++)
+            hit = sub->has ? has_chain_matches(&sub->chains[k], idx) : sel_chain_matches(&sub->chains[k], idx);
+        g_has_anchor = saved;
+        if (hit != sub->has) return 0;
     }
+    return 1;
+}
+
+static int selector_compound_matches(const SimpleSelector* s, const LunaElement* e) {
+    /* cheapest rejections first: the blooms, then a first character */
+    if ((s->sel_class_mask & ~e->class_bloom) || (s->attr_mask & ~e->attr_bloom)) return 0;
+    if (s->unsupported_pseudo) return 0;
+    if (s->is_anchor) return e - elements == g_has_anchor;
+    if (s->is_scope && (g_selector_scope < 0 ? e != &g_html : e - elements != g_selector_scope)) return 0;
+    int real = e != &g_html;
     if (s->sel_id[0] && (s->sel_id[0] != e->id[0] || strcmp(s->sel_id, e->id) != 0)) return 0;
-    if (s->sel_type[0] && (s->sel_type[0] != e->type[0] || strcmp(s->sel_type, e->type) != 0) &&
-        !(is_document_root(e) && html_compound(s))) return 0;
+    if (s->sel_type[0] && (s->sel_type[0] != e->type[0] || strcmp(s->sel_type, e->type) != 0)) return 0;
     for (int i = 0; i < s->sel_class_count; i++)
         if (!element_has_class(e, s->sel_classes[i])) return 0;
+    if (s->is_root && e->parent_idx != -1) return 0;
+    if (s->is_hover && !e->is_hovered) return 0;
+    if (s->is_active && !e->is_active) return 0;
+    if (s->is_focus && (!real || e->id_idx != g_focused_element_idx)) return 0;
+    if (s->is_focus_visible &&
+        (!real || e->id_idx != g_focused_element_idx || !g_focus_via_keyboard)) return 0;
+    if (s->is_focus_within && (real ? !element_contains_focus(e->id_idx) : g_focused_element_idx == -1)) return 0;
     if (s->is_first_child || s->is_last_child || s->has_nth) {
-        int pos, count;
-        element_sibling_info(e, &pos, &count);
+        int pos = 1, count = 1;
+        if (real) element_sibling_info(e, &pos, &count);
         if (pos == 0) return 0;
         if (s->is_first_child && pos != 1) return 0;
         if (s->is_last_child && pos != count) return 0;
-        if (s->has_nth) {
-            /* pos == a*n + b for some integer n >= 0 */
-            int a = s->nth_a, b = s->nth_b;
-            if (a == 0) {
-                if (pos != b) return 0;
-            } else {
-                int d = pos - b;
-                if (d % a != 0 || d / a < 0) return 0;
-            }
-        }
+        if (s->has_nth && !nth_match_pos(pos, s->nth_a, s->nth_b)) return 0;
     }
     for (int i = 0; i < s->not_count; i++) {
         const char* nm = s->nots[i].name;
@@ -7580,32 +8159,29 @@ int simple_selector_matches(SimpleSelector* s, LunaElement* e) {
             if (attr_selector_matches(e, nm, s->nots[i].op, s->nots[i].val)) return 0;
         }
     }
-    if (s->nthx_count && !nthx_match(s, e)) return 0;
-    if (s->pflags && !pseudo_flags_match(s->pflags, e)) return 0;
-    if (s->negated_states) {
+    for (int i = 0; i < s->attr_count; i++)
+        if (!attr_selector_matches(e, s->attrs[i].name, s->attrs[i].op, s->attrs[i].val)) return 0;
+    if (s->nthx_count && (!real || !nthx_match(s, e))) return 0;
+    if (s->pflags && (!real || !pseudo_flags_match(s->pflags, e))) return 0;
+    if (s->negated_states && real) {
         int focus = e->id_idx == g_focused_element_idx;
         if (((s->negated_states & LUNA_PS_FOCUS) && focus) ||
             ((s->negated_states & LUNA_PS_ACTIVE) && e->is_active) ||
             ((s->negated_states & LUNA_PS_FOCUS_WITHIN) && element_contains_focus(e->id_idx)) ||
             ((s->negated_states & LUNA_PS_FOCUS_VISIBLE) && focus && g_focus_via_keyboard)) return 0;
     }
-    for (int i = 0; i < s->has_count; i++)
-        if (!has_selector_matches((int)(e - elements), &s->has[i])) return 0;
-    if (s->is_hover && !e->is_hovered) return 0;
-    if (s->is_active && !e->is_active) return 0;
-    if (s->is_focus && e->id_idx != g_focused_element_idx) return 0;
-    if (s->is_focus_visible &&
-        (e->id_idx != g_focused_element_idx || !g_focus_via_keyboard)) return 0;
-    if (s->is_focus_within && !element_contains_focus(e->id_idx)) return 0;
-    if (s->is_root && e->parent_idx != -1) return 0;
-    if (s->unsupported_pseudo) return 0;
-    for (int i = 0; i < s->attr_count; i++)
-        if (!attr_selector_matches(e, s->attrs[i].name, s->attrs[i].op, s->attrs[i].val)) return 0;
-    if (!s->sel_type[0] && !s->sel_id[0] && s->sel_class_count == 0 && !s->attr_count &&
-        !s->is_first_child && !s->is_last_child && !s->has_nth && !s->not_count &&
-        !s->nthx_count && !s->pflags && !s->negated_states && !s->has_count && !s->is_root)
-        return s->is_universal ? 1 : 0;
+    for (int i = 0; i < s->host_count; i++)
+        if (!real || !g_selector_host || !g_selector_host(s->hosts[i].name, (int)(e - elements))) return 0;
+    if (s->sub_count && (!real || !sub_selectors_match(s, (int)(e - elements)))) return 0;
     return 1;
+}
+
+int simple_selector_matches(SimpleSelector* s, LunaElement* e) {
+    if (selector_compound_matches(s, e)) return 1;
+    /* What selects <html> styles the root, but only by naming something it
+     * has: `:not(.x)` must not reach a <body class=x> through it. */
+    return (s->sel_type[0] || s->sel_id[0] || s->sel_class_count || s->attr_count) && is_document_root(e) &&
+           selector_compound_matches(s, &g_html);
 }
 
 /* Match ancestors[a..] against the chain above/before `node`, with
@@ -7619,7 +8195,7 @@ int simple_selector_matches(SimpleSelector* s, LunaElement* e) {
 static const LunaElement* g_anc_bloom_elem;
 static uint64_t g_anc_bloom;
 static struct {
-    const StyleRule* rule;
+    const LunaRule* rule;
     unsigned epoch;
     int ancestor, node, result;
 } g_chain_cache[LUNA_CHAIN_CACHE_SIZE];
@@ -7632,8 +8208,8 @@ static void style_match_begin(void) {
     }
 }
 static void style_match_end(void) { g_chain_cache_active--; }
-static int match_selector_chain_uncached(StyleRule* r, int a, int node);
-static int match_selector_chain(StyleRule* r, int a, int node) {
+static int match_selector_chain_uncached(LunaRule* r, int a, int node);
+static int match_selector_chain(LunaRule* r, int a, int node) {
     if (!g_chain_cache_active || a >= r->ancestor_count)
         return match_selector_chain_uncached(r, a, node);
     int key = -node - 1;  /* distinct namespace for unnormalised root/sibling keys */
@@ -7654,44 +8230,41 @@ static int match_selector_chain(StyleRule* r, int a, int node) {
     return result;
 }
 
-static int match_selector_chain_uncached(StyleRule* r, int a, int node) {
+static int match_selector_chain_uncached(LunaRule* r, int a, int node) {
     if (a >= r->ancestor_count) return 1;
     SimpleSelector* s = &r->ancestors[a];
     switch (s->rel) {
     case LUNA_REL_CHILD: {
         int p = elements[node].parent_idx;
-        if (html_compound(s))            /* the implied <html>: body's parent */
-            return p == -1 && is_document_root(&elements[node]) &&
-                   a + 1 >= r->ancestor_count;
-        return p != -1 && simple_selector_matches(s, &elements[p]) &&
+        if (p == -1)                     /* <html>, above body */
+            return a + 1 >= r->ancestor_count && is_document_root(&elements[node]) &&
+                   selector_compound_matches(s, &g_html);
+        return p != -1 && selector_compound_matches(s, &elements[p]) &&
                match_selector_chain(r, a + 1, p);
     }
     case LUNA_REL_ADJ: {
         int p = element_prev_sibling(node);
-        return p != -1 && simple_selector_matches(s, &elements[p]) &&
+        return p != -1 && selector_compound_matches(s, &elements[p]) &&
                match_selector_chain(r, a + 1, p);
     }
     case LUNA_REL_SIB: {
         for (int p = element_prev_sibling(node); p != -1; p = element_prev_sibling(p))
-            if (simple_selector_matches(s, &elements[p]) &&
+            if (selector_compound_matches(s, &elements[p]) &&
                 match_selector_chain(r, a + 1, p)) return 1;
         return 0;
     }
     default: { /* LUNA_REL_DESC */
-        if (html_compound(s)) {          /* the implied <html>: above body */
-            int top = node;
-            while (elements[top].parent_idx != -1) top = elements[top].parent_idx;
-            return is_document_root(&elements[top]) && a + 1 >= r->ancestor_count;
-        }
-        for (int p = elements[node].parent_idx; p != -1; p = elements[p].parent_idx)
-            if (simple_selector_matches(s, &elements[p]) &&
+        int top = node;
+        for (int p = elements[node].parent_idx; p != -1; top = p, p = elements[p].parent_idx)
+            if (selector_compound_matches(s, &elements[p]) &&
                 match_selector_chain(r, a + 1, p)) return 1;
-        return 0;
+        return a + 1 >= r->ancestor_count && is_document_root(&elements[top]) &&
+               selector_compound_matches(s, &g_html);
     }
     }
 }
 
-int selector_matches(StyleRule* r, LunaElement* e) {
+int selector_matches(LunaRule* r, LunaElement* e) {
     /* ::before / ::after rules target the HOST selector but apply to the
      * generated pseudo node (generated_pseudo == 1/2).  Regular DOM nodes
      * must never match those rules. */
@@ -7710,7 +8283,7 @@ int selector_matches(StyleRule* r, LunaElement* e) {
             for (int a = 0; a < r->ancestor_count; a++) {
                 const SimpleSelector* an = &r->ancestors[a];
                 if (an->rel != LUNA_REL_DESC && an->rel != LUNA_REL_CHILD) break;
-                if (html_compound(an)) break;
+                if (an->is_anchor) break;
                 for (int i = 0; i < an->sel_class_count; i++)
                     m |= class_bit(an->sel_classes[i], strlen(an->sel_classes[i]));
             }
@@ -7724,7 +8297,7 @@ int selector_matches(StyleRule* r, LunaElement* e) {
 
 /* Like selector_matches but for pseudo-element rules against a HOST element
  * (used while spawning synthetic ::before / ::after nodes). */
-static int selector_matches_pseudo(StyleRule* r, LunaElement* e) {
+static int selector_matches_pseudo(LunaRule* r, LunaElement* e) {
     if (!simple_selector_matches(&r->target, e)) return 0;
     return match_selector_chain(r, 0, (int)(e - elements));
 }
@@ -7758,6 +8331,102 @@ void parse_declarations(char* declarations, StyleRule* rule);
 /* Apply one pre-tokenised CSS key/value to a StyleRule.
    Wraps parse_declarations so all property logic stays in one place. */
 static void apply_one_declaration(const char* key, const char* val, StyleRule* rule);
+
+static char* css_next_component(char** pp);
+
+/* `prop: inherit` (and unset, for properties that inherit): the parent's value
+ * replaces what lower rules gave. */
+static int apply_inherit(const char* key, const char* val, StyleRule* rule) {
+    static const struct { const char* key; unsigned bits; } props[] = {
+        { "font", 31 }, { "font-size", 1 }, { "font-weight", 2 }, { "font-family", 4 }, { "font-style", 8 }, { "line-height", 16 },
+        { "color", 32 }, { "text-align", 64 }, { "white-space", 128 }, { "letter-spacing", 256 }, { "text-transform", 512 },
+        { "background-color", 1024 }, { "background", 1024 }, { "border-radius", 2048 } };
+    const int unset = !strcmp(val, "unset");
+    if (!unset && strcmp(val, "inherit")) return 0;
+    for (size_t i = 0; i < sizeof props / sizeof *props; i++) {
+        if (strcmp(key, props[i].key)) continue;
+        const unsigned b = props[i].bits;
+        if (unset && b >= 1024) return 0;
+        rule->inherit |= b;
+        if (b & 1) rule->has_font_size = 0;
+        if (b & 2) rule->has_font_weight = 0;
+        if (b & 4) rule->has_font_face = 0;
+        if (b & 8) rule->has_font_italic = 0;
+        if (b & 16) rule->has_line_height = 0;
+        if (b & 32) rule->has_color = 0;
+        if (b & 64) rule->has_text_align = 0;
+        if (b & 128) rule->has_white_space = 0;
+        if (b & 256) rule->has_letter_spacing = 0;
+        if (b & 512) rule->has_text_transform = 0;
+        if (b & 1024) rule->has_bg = 0;
+        if (b & 2048) rule->has_radius = 0;
+        return 1;
+    }
+    return 0;
+}
+
+/* border and its longhands, side by side (web documents). */
+static int apply_border(const char* key, const char* val, StyleRule* rule) {
+    static const struct { const char* name; int sides; } at[] = {
+        { "-top", 1 }, { "-right", 2 }, { "-bottom", 4 }, { "-left", 8 }, { "-block-start", 1 }, { "-inline-end", 2 },
+        { "-block-end", 4 }, { "-inline-start", 8 }, { "-block", 5 }, { "-inline", 10 } };
+    static const char* const styles[] = { "none", "hidden", "solid", "dashed", "dotted", "double", "groove", "ridge", "inset", "outset" };
+    if (strncmp(key, "border", 6)) return 0;
+    const char* rest = key + 6;
+    int sides = 15;
+    for (size_t i = 0; i < sizeof at / sizeof *at; i++) {
+        size_t n = strlen(at[i].name);
+        if (!strncmp(rest, at[i].name, n) && (!rest[n] || rest[n] == '-')) {
+            /* the longer names first: -block-start is not -block */
+            if ((at[i].sides == 5 || at[i].sides == 10) && (!strncmp(rest + n, "-start", 6) || !strncmp(rest + n, "-end", 4))) continue;
+            sides = at[i].sides;
+            rest += n;
+            break;
+        }
+    }
+    const int what = !*rest ? 0 : !strcmp(rest, "-width") ? 1 : !strcmp(rest, "-style") ? 2 : !strcmp(rest, "-color") ? 3 : -1;
+    if (what < 0) return 0;
+    if (!strcmp(val, "inherit")) return 1;
+    char buf[512];
+    snprintf(buf, sizeof buf, "%s", val);
+    char* p = buf;
+    char* tok;
+    LunaSide v[4];
+    unsigned has[4] = { 0, 0, 0, 0 };
+    int n = 0;
+    memset(v, 0, sizeof v);
+    if (!what) { v[0].w = 3.0f; has[0] = 0x1111; n = 1; }         /* what is left out is reset */
+    while ((tok = css_next_component(&p)) && (!what || n < 4)) {
+        LunaSide* o = &v[what ? n : 0];
+        unsigned* h = &has[what ? n : 0];
+        int style = -1;
+        for (int i = 0; i < 10; i++) if (!luna_strcasecmp(tok, styles[i])) style = i;
+        if (style >= 0) { o->style = style < 2 ? 0 : style; *h |= 0x10; }
+        else if (isdigit((unsigned char)*tok) || *tok == '.' || *tok == '+' || *tok == '-') { o->w = fmaxf(0.0f, parse_float_val(tok)); *h |= 1; }
+        else if (!strcmp(tok, "thin")) { o->w = 1.0f; *h |= 1; }
+        else if (!strcmp(tok, "medium")) { o->w = 3.0f; *h |= 1; }
+        else if (!strcmp(tok, "thick")) { o->w = 5.0f; *h |= 1; }
+        else if (!luna_strcasecmp(tok, "currentcolor")) *h |= 0x1100;
+        else if (css_color_valid(tok)) { o->a = 1.0f; parse_color(tok, &o->r, &o->g, &o->b, &o->a); *h = (*h & ~0x1000u) | 0x100; }
+        else if (what) return 1;
+        if (what) n++;
+    }
+    if (!what) has[0] |= 0x100;
+    static const int from[4][4] = { {0,0,0,0}, {0,1,0,1}, {0,1,2,1}, {0,1,2,3} };
+    for (int i = 0; i < 4 && n; i++) {
+        if (!(sides & 1 << i)) continue;
+        const int k = sides == 15 ? from[n - 1][i] : n > 1 && i >= 1 && (sides == 5 ? i == 2 : i == 1) ? 1 : 0;
+        LunaSide* o = &rule->bside[i];
+        if (has[k] & 1) o->w = v[k].w;
+        if (has[k] & 0x10) o->style = v[k].style;
+        if (has[k] & 0x100) {
+            o->r = v[k].r; o->g = v[k].g; o->b = v[k].b; o->a = v[k].a;
+            rule->bside_has &= ~(0x1000u << i);
+        }
+        rule->bside_has |= has[k] << i;
+    }
+    return 1;
+}
 
 /* Logical properties, for horizontal-tb / ltr text: inline is x, block is y. */
 static int apply_logical_property(const char* key, const char* val, StyleRule* rule) {
@@ -7810,7 +8479,24 @@ static int apply_logical_property(const char* key, const char* val, StyleRule* r
 static void apply_one_declaration(const char* key, const char* val, StyleRule* rule) {
     /* Skip CSS custom properties (--name: value) — resolved by cssparser.h */
     if (!key || !val || strncmp(key, "--", 2) == 0) return;
+    if (g_luna_web_compat && (apply_border(key, val, rule) || apply_inherit(key, val, rule))) return;
     if (apply_logical_property(key, val, rule)) return;
+    if (g_luna_web_compat && (!strcmp(val, "initial") || !strcmp(val, "unset") || !strcmp(val, "revert"))) {
+        static const char* const initial[][2] = {
+            { "width", "auto" }, { "height", "auto" }, { "min-width", "auto" }, { "min-height", "auto" }, { "max-width", "none" }, { "max-height", "none" },
+            { "margin", "0" }, { "margin-top", "0" }, { "margin-right", "0" }, { "margin-bottom", "0" }, { "margin-left", "0" },
+            { "padding", "0" }, { "padding-top", "0" }, { "padding-right", "0" }, { "padding-bottom", "0" }, { "padding-left", "0" },
+            { "position", "static" }, { "top", "auto" }, { "right", "auto" }, { "bottom", "auto" }, { "left", "auto" }, { "inset", "auto" },
+            { "float", "none" }, { "clear", "none" }, { "overflow", "visible" }, { "overflow-x", "visible" }, { "overflow-y", "visible" },
+            { "opacity", "1" }, { "transform", "none" }, { "filter", "none" }, { "box-shadow", "none" }, { "background", "none" }, { "background-image", "none" },
+            { "background-color", "transparent" }, { "border-radius", "0" }, { "text-decoration", "none" }, { "z-index", "auto" }, { "visibility", "visible" },
+            { "flex", "0 1 auto" }, { "flex-grow", "0" }, { "flex-shrink", "1" }, { "flex-basis", "auto" }, { "flex-direction", "row" }, { "flex-wrap", "nowrap" },
+            { "align-items", "normal" }, { "align-self", "auto" }, { "justify-content", "normal" }, { "gap", "0" }, { "display", "inline" },
+            { "text-overflow", "clip" }, { "animation", "none" }, { "font-weight", "normal" }, { "font-style", "normal" }, { "letter-spacing", "normal" },
+            { "text-transform", "none" }, { "white-space", "normal" }, { "line-height", "normal" }, { "font-size", "medium" } };
+        for (size_t i = 0; i < sizeof initial / sizeof *initial; i++)
+            if (!strcmp(key, initial[i][0]) && !(val[0] == 'r' && !strcmp(key, "display"))) { apply_one_declaration(key, initial[i][1], rule); return; }
+    }
     /* `all: unset | initial | revert` — back to the box a bare element has: the boxes a
      * UI stylesheet gives controls (background, border, padding) go, later declarations
      * of the same rule apply on top.  (Inherited text properties already inherit.) */
@@ -8338,8 +9024,16 @@ void parse_declarations(char* declarations, StyleRule* rule) {
             *colon = '\0';
             char* key = prop; char* val = colon + 1;
             trim_whitespace(key); trim_whitespace(val);
+            char resolved[CSS_MAX_VALUE];
+            const float em_px = g_em_px;
+            const int is_font = !strcmp(key, "font-size") || !strcmp(key, "font");
+            if (is_font) g_em_px = g_em_parent_px;
+            if (css_resolve_math(val, resolved, sizeof resolved)) val = resolved;
 
-            if      (strcmp(key, "background-color") == 0) {
+            if (g_luna_web_compat && (apply_border(key, val, rule) || apply_inherit(key, val, rule) || apply_logical_property(key, val, rule))) {
+                /* done */
+            }
+            else if (strcmp(key, "background-color") == 0) {
                 float cr = rule->bg_r, cg = rule->bg_g, cb = rule->bg_b, ca = rule->bg_a;
                 parse_color(val, &cr, &cg, &cb, &ca);
                 if (!g_color_invalid) { rule->has_bg = 1; rule->bg_r = cr; rule->bg_g = cg; rule->bg_b = cb; rule->bg_a = ca; }
@@ -8482,15 +9176,15 @@ void parse_declarations(char* declarations, StyleRule* rule) {
                 }
             }
             else if (strcmp(key, "padding") == 0)          { parse_padding_shorthand(val, rule); }
-            else if (strcmp(key, "padding-top") == 0)      { rule->has_padding = 1; rule->has_pad_t = 1; rule->pad_t = parse_float_val(val); }
-            else if (strcmp(key, "padding-right") == 0)    { rule->has_padding = 1; rule->has_pad_r = 1; rule->pad_r = parse_float_val(val); }
-            else if (strcmp(key, "padding-bottom") == 0)   { rule->has_padding = 1; rule->has_pad_b = 1; rule->pad_b = parse_float_val(val); }
-            else if (strcmp(key, "padding-left") == 0)     { rule->has_padding = 1; rule->has_pad_l = 1; rule->pad_l = parse_float_val(val); }
+            else if (strcmp(key, "padding-top") == 0)      { rule->has_padding = 1; rule->has_pad_t = 1; rule->pad_t = css_edge(val, &rule->edge_pct[4]); }
+            else if (strcmp(key, "padding-right") == 0)    { rule->has_padding = 1; rule->has_pad_r = 1; rule->pad_r = css_edge(val, &rule->edge_pct[5]); }
+            else if (strcmp(key, "padding-bottom") == 0)   { rule->has_padding = 1; rule->has_pad_b = 1; rule->pad_b = css_edge(val, &rule->edge_pct[6]); }
+            else if (strcmp(key, "padding-left") == 0)     { rule->has_padding = 1; rule->has_pad_l = 1; rule->pad_l = css_edge(val, &rule->edge_pct[7]); }
             else if (strcmp(key, "margin") == 0)           { parse_margin_shorthand(val, rule); }
-            else if (strcmp(key, "margin-top") == 0)       { rule->has_margin = 1; rule->has_margin_top = 1; if (strcmp(val,"auto")==0) rule->margin_top_auto=1; else rule->margin_top = parse_float_val(val); }
-            else if (strcmp(key, "margin-right") == 0)     { rule->has_margin = 1; rule->has_margin_right = 1; if (strcmp(val,"auto")==0) rule->margin_right_auto=1; else rule->margin_right = parse_float_val(val); }
-            else if (strcmp(key, "margin-bottom") == 0)    { rule->has_margin = 1; rule->has_margin_bottom = 1; if (strcmp(val,"auto")==0) rule->margin_bottom_auto=1; else rule->margin_bottom = parse_float_val(val); }
-            else if (strcmp(key, "margin-left") == 0)      { rule->has_margin = 1; rule->has_margin_left = 1; if (strcmp(val,"auto")==0) rule->margin_left_auto=1; else rule->margin_left = parse_float_val(val); }
+            else if (strcmp(key, "margin-top") == 0)       { rule->has_margin = 1; rule->has_margin_top = 1; rule->margin_top_auto = strcmp(val,"auto")==0; rule->margin_top = rule->margin_top_auto ? 0.0f : css_edge(val, &rule->edge_pct[0]); }
+            else if (strcmp(key, "margin-right") == 0)     { rule->has_margin = 1; rule->has_margin_right = 1; rule->margin_right_auto = strcmp(val,"auto")==0; rule->margin_right = rule->margin_right_auto ? 0.0f : css_edge(val, &rule->edge_pct[1]); }
+            else if (strcmp(key, "margin-bottom") == 0)    { rule->has_margin = 1; rule->has_margin_bottom = 1; rule->margin_bottom_auto = strcmp(val,"auto")==0; rule->margin_bottom = rule->margin_bottom_auto ? 0.0f : css_edge(val, &rule->edge_pct[2]); }
+            else if (strcmp(key, "margin-left") == 0)      { rule->has_margin = 1; rule->has_margin_left = 1; rule->margin_left_auto = strcmp(val,"auto")==0; rule->margin_left = rule->margin_left_auto ? 0.0f : css_edge(val, &rule->edge_pct[3]); }
             else if (strcmp(key, "float") == 0) { rule->has_float = 1; rule->css_float = !strcmp(val,"left") ? 1 : !strcmp(val,"right") ? 2 : 0; }
             else if (strcmp(key, "clear") == 0) { rule->has_clear = 1; rule->css_clear = !strcmp(val,"left") ? 1 : !strcmp(val,"right") ? 2 : !strcmp(val,"both") ? 3 : 0; }
             else if (strcmp(key, "inset") == 0)            { parse_inset_shorthand(val, rule); }
@@ -8538,7 +9232,9 @@ void parse_declarations(char* declarations, StyleRule* rule) {
             else if (strcmp(key, "cursor") == 0)           { rule->has_cursor = 1; rule->cursor_type = parse_cursor_type(val); rule->cursor_pointer = (rule->cursor_type == 1); }
             else if (strcmp(key, "display") == 0) {
                 rule->has_display = 1;
-                rule->inline_level = strcmp(val, "inline") == 0 ? 1 :
+                rule->display_contents = !strcmp(val, "contents");
+                rule->display_kw = display_keyword(val);
+                rule->inline_level = strcmp(val, "inline") == 0 || rule->display_contents ? 1 :
                     (strncmp(val, "inline-", 7) == 0) ? 2 : 0;
                 if (strcmp(val, "none") == 0) {
                     rule->display_none = 1;
@@ -8671,10 +9367,9 @@ void parse_declarations(char* declarations, StyleRule* rule) {
             }
             else if (strcmp(key, "grid-template-columns") == 0) {
                 rule->has_grid_template_columns = 1;
-                g_grid_tracks_are_columns = 1;
                 parse_grid_tracks(val, rule->grid_col_track, rule->grid_col_type,
                                   rule->grid_col_min, &rule->grid_col_count);
-                g_grid_tracks_are_columns = 0;
+                rule->grid_rep_at = g_grid_rep_at; rule->grid_rep_n = g_grid_rep_n; rule->grid_rep_fit = g_grid_rep_fit;
             }
             else if (strcmp(key, "grid-template-rows") == 0) {
                 rule->has_grid_template_rows = 1;
@@ -8684,11 +9379,35 @@ void parse_declarations(char* declarations, StyleRule* rule) {
             else if (strcmp(key, "grid-template-areas") == 0) {
                 parse_grid_template_areas(val, rule);
             }
-            else if (strcmp(key, "column-gap") == 0) {
+            else if (strcmp(key, "grid-template") == 0 || strcmp(key, "grid") == 0) {
+                /* rows / columns, or the area strings with their row sizes / columns */
+                const char* slash = val;
+                char quote = 0;
+                for (; *slash && (quote || *slash != '/'); slash++) {
+                    if (quote) { if (*slash == quote) quote = 0; }
+                    else if (*slash == '"' || *slash == '\'') quote = *slash;
+                }
+                char part[CSS_MAX_VALUE];
+                snprintf(part, sizeof part, "%.*s", (int)(slash - val), val);
+                if (strpbrk(part, "\"'")) parse_grid_template_areas(part, rule);
+                else if (!strstr(part, "auto-flow")) {
+                    rule->has_grid_template_rows = 1;
+                    trim_whitespace(part);
+                    parse_grid_tracks(part, rule->grid_row_track, rule->grid_row_type, rule->grid_row_min, &rule->grid_row_count);
+                }
+                if (*slash && !strstr(slash, "auto-flow")) {
+                    rule->has_grid_template_columns = 1;
+                    snprintf(part, sizeof part, "%s", slash + 1);
+                    trim_whitespace(part);
+                    parse_grid_tracks(part, rule->grid_col_track, rule->grid_col_type, rule->grid_col_min, &rule->grid_col_count);
+                    rule->grid_rep_at = g_grid_rep_at; rule->grid_rep_n = g_grid_rep_n; rule->grid_rep_fit = g_grid_rep_fit;
+                }
+            }
+            else if (strcmp(key, "column-gap") == 0 || strcmp(key, "grid-column-gap") == 0) {
                 rule->has_column_gap = 1;
                 rule->grid_col_gap = parse_float_val(val);
             }
-            else if (strcmp(key, "row-gap") == 0) {
+            else if (strcmp(key, "row-gap") == 0 || strcmp(key, "grid-row-gap") == 0) {
                 rule->has_row_gap = 1;
                 rule->grid_row_gap = parse_float_val(val);
             }
@@ -8709,14 +9428,48 @@ void parse_declarations(char* declarations, StyleRule* rule) {
             else if (strcmp(key, "grid-column") == 0) {
                 int span = 1;
                 int col = parse_grid_line_val(val, &span);
-                rule->has_grid_column = 1; rule->grid_col = col >= 0 ? col : -1;
+                rule->has_grid_column = 1; rule->grid_col = col;
                 rule->has_grid_column_span = 1; rule->grid_col_span = span;
             }
             else if (strcmp(key, "grid-row") == 0) {
                 int span = 1;
                 int row = parse_grid_line_val(val, &span);
-                rule->has_grid_row = 1; rule->grid_row = row >= 0 ? row : -1;
+                rule->has_grid_row = 1; rule->grid_row = row;
                 rule->has_grid_row_span = 1; rule->grid_row_span = span;
+            }
+            else if (!strcmp(key, "grid-column-start") || !strcmp(key, "grid-column-end") ||
+                     !strcmp(key, "grid-row-start") || !strcmp(key, "grid-row-end")) {
+                int row = key[5] == 'r', end = key[strlen(key) - 1] == 'd';
+                int* has = row ? &rule->has_grid_row : &rule->has_grid_column;
+                int* at = row ? &rule->grid_row : &rule->grid_col;
+                int* has_span = row ? &rule->has_grid_row_span : &rule->has_grid_column_span;
+                int* span = row ? &rule->grid_row_span : &rule->grid_col_span;
+                char joined[128];
+                if (!end) snprintf(joined, sizeof joined, *has_span && *span > 1 ? "%s / span %d" : "%s", val, *span);
+                else if (*has && *at >= 0) snprintf(joined, sizeof joined, "%d / %s", *at + 1, val);
+                else if (!strncmp(val, "span", 4)) snprintf(joined, sizeof joined, "%s", val);
+                else snprintf(joined, sizeof joined, "auto / %s", val);
+                int sp = 1, line = parse_grid_line_val(joined, &sp);
+                if (line != -1 || !end) { *has = 1; *at = line; }
+                *has_span = 1; *span = sp;
+            }
+            else if (strcmp(key, "grid-area") == 0 && (strchr(val, '/') || isdigit((unsigned char)*val) || *val == '-')) {
+                /* row-start / column-start / row-end / column-end */
+                char part[4][48] = {{0}}, joined[128];
+                const char* q = val;
+                for (int i = 0; i < 4 && *q; i++) {
+                    const char* sl = strchr(q, '/');
+                    snprintf(part[i], sizeof part[i], "%.*s", (int)(sl ? sl - q : (long)strlen(q)), q);
+                    if (!sl) break;
+                    q = sl + 1;
+                }
+                for (int i = 0; i < 2; i++) {
+                    int sp = 1;
+                    snprintf(joined, sizeof joined, part[i + 2][0] ? "%s/%s" : "%s", part[i][0] ? part[i] : "auto", part[i + 2]);
+                    int line = parse_grid_line_val(joined, &sp);
+                    if (i) { rule->has_grid_column = rule->has_grid_column_span = 1; rule->grid_col = line; rule->grid_col_span = sp; }
+                    else { rule->has_grid_row = rule->has_grid_row_span = 1; rule->grid_row = line; rule->grid_row_span = sp; }
+                }
             }
             else if (strcmp(key, "grid-area") == 0) {
                 rule->has_grid_area = 1;
@@ -8807,20 +9560,20 @@ void parse_declarations(char* declarations, StyleRule* rule) {
                 rule->scroll_padding_left = parse_float_val(val);
             }
             else if (strcmp(key, "min-width") == 0) {
-                rule->has_min_width = 1;
+                rule->has_min_width = g_luna_web_compat && !strcmp(val, "auto") ? -1 : 1;
                 const char* pc = strchr(val, '%');
                 rule->min_width_pct = pc != NULL;
                 rule->min_width = pc ? strtof(val, NULL) / 100.0f : parse_float_val(val);
             }
             else if (strcmp(key, "min-height") == 0) {
-                rule->has_min_height = 1;
+                rule->has_min_height = g_luna_web_compat && !strcmp(val, "auto") ? -1 : 1;
                 rule->min_height = parse_float_val(val);
             }
             else if (strcmp(key, "max-width") == 0) {
                 /* `none` removes the constraint.  Parsing it as zero
                  * collapses flex items that clear a previous max-width. */
+                rule->has_max_width = strcmp(val, "none") ? 1 : -1;       /* -1: lifts an earlier one */
                 if (strcmp(val, "none") != 0) {
-                    rule->has_max_width = 1;
                     parse_length_calc(val, &rule->max_width,
                                       &rule->max_width_pct,
                                       &rule->raw_max_width_off);
@@ -8831,8 +9584,8 @@ void parse_declarations(char* declarations, StyleRule* rule) {
             else if (strcmp(key, "max-height") == 0) {
                 /* Keep percentage max-height as a ratio.  Parsing `90%` with
                  * parse_float_val() produced 90px and collapsed modal panels. */
+                rule->has_max_height = strcmp(val, "none") ? 1 : -1;
                 if (strcmp(val, "none") != 0) {
-                    rule->has_max_height = 1;
                     parse_length_calc(val, &rule->max_height,
                                       &rule->max_height_pct,
                                       &rule->raw_max_height_off);
@@ -8840,22 +9593,16 @@ void parse_declarations(char* declarations, StyleRule* rule) {
                         rule->raw_max_height = rule->max_height;
                 }
             }
-            else if (strcmp(key, "gap") == 0) {
-                rule->has_gap = 1;
-                char gbuf[64];
-                strncpy(gbuf, val, sizeof(gbuf) - 1);
-                gbuf[sizeof(gbuf) - 1] = '\0';
-                char* g2 = strchr(gbuf, ' ');
-                if (g2) {
-                    *g2 = '\0';
-                    rule->flex_gap = parse_float_val(gbuf);
-                    rule->has_column_gap = 1;
-                    rule->has_row_gap = 1;
-                    rule->grid_col_gap = rule->flex_gap;
-                    rule->grid_row_gap = parse_float_val(g2 + 1);
-                } else {
-                    rule->flex_gap = parse_float_val(gbuf);
-                }
+            else if (strcmp(key, "gap") == 0 || strcmp(key, "grid-gap") == 0) {   /* <row> <column>? */
+                char gbuf[128];
+                snprintf(gbuf, sizeof gbuf, "%s", val);
+                char* g2 = gbuf;
+                for (int depth = 0; *g2 && (depth || *g2 != ' '); g2++) depth += *g2 == '(' ? 1 : *g2 == ')' ? -1 : 0;
+                if (*g2) *g2++ = '\0';
+                rule->has_gap = rule->has_column_gap = rule->has_row_gap = 1;
+                rule->grid_row_gap = parse_float_val(gbuf);
+                rule->grid_col_gap = *g2 ? parse_float_val(g2) : rule->grid_row_gap;
+                rule->flex_gap = rule->grid_col_gap;
             }
             else if (strcmp(key, "flex-grow") == 0) {
                 rule->has_flex_grow = 1;
@@ -8867,12 +9614,7 @@ void parse_declarations(char* declarations, StyleRule* rule) {
             }
             else if (strcmp(key, "flex-basis") == 0) {
                 rule->has_flex_basis = 1;
-                if (strstr(val, "auto")) {
-                    rule->flex_basis_auto = 1;
-                } else {
-                    rule->flex_basis = parse_float_val(val);
-                    rule->flex_basis_auto = 0;
-                }
+                set_flex_basis(rule, val);
             }
             else if (strcmp(key, "flex") == 0) {
                 char fbuf[64];
@@ -8900,19 +9642,16 @@ void parse_declarations(char* declarations, StyleRule* rule) {
                             if (end != toks[1] && *end == '\0') {
                                 rule->flex_shrink = second;
                                 if (nt > 2) {
-                                    rule->flex_basis = parse_float_val(toks[2]);
-                                    rule->flex_basis_auto = strstr(toks[2], "auto") != NULL;
+                                    set_flex_basis(rule, toks[2]);
                                 }
                             } else {
                                 rule->flex_shrink = 1.0f;
-                                rule->flex_basis = parse_float_val(toks[1]);
-                                rule->flex_basis_auto = strstr(toks[1], "auto") != NULL;
+                                set_flex_basis(rule, toks[1]);
                             }
                         }
                     } else if (nt > 0) {
                         rule->flex_grow = rule->flex_shrink = 1.0f;
-                        rule->flex_basis = parse_float_val(toks[0]);
-                        rule->flex_basis_auto = strstr(toks[0], "auto") != NULL;
+                        set_flex_basis(rule, toks[0]);
                     }
                 }
             }
@@ -9035,6 +9774,7 @@ void parse_declarations(char* declarations, StyleRule* rule) {
             }
             else if (strcmp(key, "vertical-align") == 0) {
                 rule->has_valign = 1;
+                rule->valign_base = strcmp(val, "baseline") == 0;
                 rule->valign = strcmp(val, "top") == 0 || strcmp(val, "text-top") == 0 || strcmp(val, "baseline") == 0 ? TBL_VALIGN_TOP :
                                strcmp(val, "middle") == 0 ? TBL_VALIGN_MIDDLE :
                                strcmp(val, "bottom") == 0 || strcmp(val, "text-bottom") == 0 ? TBL_VALIGN_BOTTOM : 0;
@@ -9061,7 +9801,9 @@ void parse_declarations(char* declarations, StyleRule* rule) {
             }
             else if (strcmp(key, "white-space") == 0) {
                 rule->has_white_space = 1;
-                rule->white_space = (strstr(val, "nowrap") != NULL) ? 1 : 0;
+                rule->white_space = strstr(val, "nowrap") ? 1 : !strcmp(val, "pre") ? 2 :
+                                    !strcmp(val, "pre-wrap") || !strcmp(val, "break-spaces") ? 3 : !strcmp(val, "pre-line") ? 4 : 0;
+                if (rule->white_space > 1 && !g_luna_web_compat) rule->white_space = 0;
             }
             else if (strcmp(key, "text-overflow") == 0) {
                 rule->has_text_overflow = 1;
@@ -9343,6 +10085,16 @@ void parse_declarations(char* declarations, StyleRule* rule) {
                                                    : LUNA_BG_SIZE_AUTO;
                 }
             }
+            else if (strcmp(key, "object-fit") == 0) {
+                /* An <img> is painted as a background picture, so this is its
+                 * background-size, centred like object-position's default. */
+                rule->has_bg_size = 1;
+                rule->bg_size_mode = !strcmp(val, "cover") ? 1 : !strcmp(val, "contain") || !strcmp(val, "scale-down") ? 2 : 3;
+                rule->bg_size_wu = rule->bg_size_hu = !strcmp(val, "none") ? LUNA_BG_SIZE_AUTO : LUNA_BG_SIZE_PCT;
+                rule->bg_size_w = rule->bg_size_h = 100.0f;
+                rule->has_bg_pos = 1; rule->bg_pos_x = rule->bg_pos_y = 0.5f;
+                rule->bg_pos_x_px = rule->bg_pos_y_px = 0;
+            }
             else if (strcmp(key, "background-position") == 0 || strcmp(key, "mask-position") == 0 ||
                      strcmp(key, "-webkit-mask-position") == 0) {
                 rule->has_bg_pos = 1;
@@ -9444,6 +10196,7 @@ void parse_declarations(char* declarations, StyleRule* rule) {
                 /* Accepted for CSS parity; drawing stays CSS-box based. */
             }
             else if (strcmp(key, "inset") == 0) { parse_inset_shorthand(val, rule); }
+            if (is_font) g_em_px = em_px;
         }
         if (!semi) break;
         prop = semi + 1;
@@ -9451,8 +10204,13 @@ void parse_declarations(char* declarations, StyleRule* rule) {
 }
 
 static int cmp_rule_order(const void* a, const void* b) {
-    const StyleRule* ra = &css_rules[*(const int*)a];
-    const StyleRule* rb = &css_rules[*(const int*)b];
+    const LunaRule* ra = &css_rules[*(const int*)a];
+    const LunaRule* rb = &css_rules[*(const int*)b];
+    if (ra->important != rb->important) return ra->important < rb->important ? -1 : 1;
+    if (ra->layer != rb->layer) {        /* the order of layers is reversed for !important */
+        int la = css_layer_rank(ra->layer), lb = css_layer_rank(rb->layer);
+        return (la < lb) != (ra->important != 0) ? -1 : 1;
+    }
     if (ra->specificity != rb->specificity)
         return ra->specificity < rb->specificity ? -1 : 1;
     if (ra->source_order != rb->source_order)
@@ -9462,7 +10220,8 @@ static int cmp_rule_order(const void* a, const void* b) {
 
 static void rebuild_rule_order(void) {
     int old = g_rule_sorted_count;
-    if (old > rule_count) old = 0;
+    if (old > rule_count || g_css_layers_moved) old = 0;
+    g_css_layers_moved = 0;
     int added = rule_count - old;
     if (!added) return;
     for (int i = old; i < rule_count; i++) g_rule_order[i] = i;
@@ -9513,242 +10272,347 @@ static void parse_nth_arg(const char* arg, int* out_a, int* out_b) {
     }
 }
 
-/* Fill structural pseudo-class state (:first-child, :nth-child, :not, ...) */
-static int apply_structural_pseudo(SimpleSelector* ss, const CSSSelectorPart* p) {
-    if      (strcmp(p->name, "first-child") == 0) ss->is_first_child = 1;
-    else if (strcmp(p->name, "last-child")  == 0) ss->is_last_child = 1;
-    else if (strcmp(p->name, "nth-child")   == 0) {
-        ss->has_nth = 1;
-        parse_nth_arg(p->pseudo_arg, &ss->nth_a, &ss->nth_b);
-    }
-    else if (strcmp(p->name, "not") == 0) {
-        /* one simple selector: type, #id, .class or [attribute] */
-        if (ss->not_count >= 3) return 0;
-        Lexer lx;
-        CSSSelector sel;
-        lex_init(&lx, p->pseudo_arg, strlen(p->pseudo_arg));
-        lex_skip_ws(&lx);
-        if (!parse_one_selector(&lx, &sel) || sel.compound_count != 1 || sel.compounds[0].part_count != 1) return 0;
-        const CSSSelectorPart* np = &sel.compounds[0].parts[0];
-        if (np->type == CSS_SEL_PSEUDO_CLASS) {
-            if (!strcmp(np->name, "focus")) ss->negated_states |= LUNA_PS_FOCUS;
-            else if (!strcmp(np->name, "active")) ss->negated_states |= LUNA_PS_ACTIVE;
-            else if (!strcmp(np->name, "focus-within")) ss->negated_states |= LUNA_PS_FOCUS_WITHIN;
-            else if (!strcmp(np->name, "focus-visible")) ss->negated_states |= LUNA_PS_FOCUS_VISIBLE;
-            else return 0;
-            return 1;
+static int convert_compound_parts(const CSSCompound* cmp, SimpleSelector* ss);
+
+/* One complex selector into the arena.  anchored: it is the argument of a
+ * :has() and lead relates it to the element tested. */
+static int convert_sel_chain(const CSSSelector* cs, SelChain* out, int anchored, int lead) {
+    int n = cs->compound_count - 1 + (anchored ? 1 : 0), spec = 0;
+    memset(out, 0, sizeof *out);
+    out->lead = lead;
+    out->target = (SimpleSelector*)rule_mem(sizeof(SimpleSelector));
+    out->ancestors = n ? (SimpleSelector*)rule_mem(sizeof(SimpleSelector) * (size_t)n) : NULL;
+    if (!out->target || (n && !out->ancestors)) return -1;
+    if (!convert_compound_parts(&cs->compounds[cs->compound_count - 1], out->target)) return -1;
+    spec = out->target->spec;
+    for (int ci = cs->compound_count - 2; ci >= 0; ci--) {
+        SimpleSelector* an = &out->ancestors[out->ancestor_count++];
+        if (!convert_compound_parts(&cs->compounds[ci], an)) return -1;
+        spec += an->spec;
+        switch (cs->compounds[ci + 1].combinator) {
+        case CSS_COMB_CHILD:    an->rel = LUNA_REL_CHILD; break;
+        case CSS_COMB_ADJACENT: an->rel = LUNA_REL_ADJ;   break;
+        case CSS_COMB_SIBLING:  an->rel = LUNA_REL_SIB;   break;
+        default:                an->rel = LUNA_REL_DESC;  break;
         }
-        int i = ss->not_count;
-        ss->nots[i].op = 0; ss->nots[i].val[0] = '\0';
-        snprintf(ss->nots[i].name, sizeof ss->nots[i].name, "%s", np->name);
-        switch (np->type) {
-        case CSS_SEL_TYPE: case CSS_SEL_UNIVERSAL: ss->nots[i].kind = 0; break;
-        case CSS_SEL_ID: ss->nots[i].kind = 1; break;
-        case CSS_SEL_CLASS: ss->nots[i].kind = 2; break;
-        case CSS_SEL_ATTR: ss->nots[i].kind = 3; break;
-        case CSS_SEL_ATTR_EQ: case CSS_SEL_ATTR_INCLUDES: case CSS_SEL_ATTR_DASH:
-        case CSS_SEL_ATTR_PREFIX: case CSS_SEL_ATTR_SUFFIX: case CSS_SEL_ATTR_SUBSTR:
-            ss->nots[i].kind = 3;
-            snprintf(ss->nots[i].val, sizeof ss->nots[i].val, "%s", np->attr_val);
-            ss->nots[i].op = np->type == CSS_SEL_ATTR_EQ ? '=' : np->type == CSS_SEL_ATTR_INCLUDES ? '~' :
-                             np->type == CSS_SEL_ATTR_DASH ? '|' : np->type == CSS_SEL_ATTR_PREFIX ? '^' :
-                             np->type == CSS_SEL_ATTR_SUFFIX ? '$' : '*';
-            break;
-        default: return 0;
-        }
-        ss->not_count++;
     }
-    else if (strcmp(p->name, "link") == 0 || strcmp(p->name, "any-link") == 0) ss->pflags |= LUNA_PS_LINK;
-    else if (strcmp(p->name, "checked") == 0)  ss->pflags |= LUNA_PS_CHECKED;
-    else if (strcmp(p->name, "disabled") == 0) ss->pflags |= LUNA_PS_DISABLED;
-    else if (strcmp(p->name, "enabled") == 0)  ss->pflags |= LUNA_PS_ENABLED;
-    else if (strcmp(p->name, "empty") == 0)    ss->pflags |= LUNA_PS_EMPTY;
-    else if (strcmp(p->name, "only-child") == 0) { ss->is_first_child = 1; ss->is_last_child = 1; }
-    else if (!strcmp(p->name, "first-of-type") || !strcmp(p->name, "last-of-type") || !strcmp(p->name, "only-of-type") ||
-             !strcmp(p->name, "nth-of-type") || !strcmp(p->name, "nth-last-child") || !strcmp(p->name, "nth-last-of-type")) {
-        int want = !strcmp(p->name, "only-of-type") ? 2 : 1;
-        if (ss->nthx_count + want > 3) return 0;
-        int kind = 1, a = 0, b = 1;
-        if (!strcmp(p->name, "last-of-type")) kind = 3;
-        else if (!strcmp(p->name, "nth-of-type")) parse_nth_arg(p->pseudo_arg, &a, &b);
-        else if (!strcmp(p->name, "nth-last-child")) { kind = 2; parse_nth_arg(p->pseudo_arg, &a, &b); }
-        else if (!strcmp(p->name, "nth-last-of-type")) { kind = 3; parse_nth_arg(p->pseudo_arg, &a, &b); }
-        ss->nthx[ss->nthx_count].kind = kind; ss->nthx[ss->nthx_count].a = a; ss->nthx[ss->nthx_count].b = b; ss->nthx_count++;
-        if (want == 2) { ss->nthx[ss->nthx_count].kind = 3; ss->nthx[ss->nthx_count].a = 0; ss->nthx[ss->nthx_count].b = 1; ss->nthx_count++; }
+    if (anchored) {
+        SimpleSelector* an = &out->ancestors[out->ancestor_count++];
+        memset(an, 0, sizeof *an);
+        an->sel_type = an->sel_id = "";
+        for (int i = 0; i < MAX_SEL_CLASSES; i++) an->sel_classes[i] = "";
+        an->is_anchor = 1;
+        an->rel = (unsigned char)lead;
     }
-    else if (strcmp(p->name, "has") == 0) {
-        if (ss->has_count >= 2) return 0;
-        const char* a = p->pseudo_arg;
-        while (isspace((unsigned char)*a)) a++;
-        int rel = LUNA_REL_DESC;
-        if (*a == '>') { rel = LUNA_REL_CHILD; a++; }
-        else if (*a == '+') { rel = LUNA_REL_ADJ; a++; }
-        else if (*a == '~') { rel = LUNA_REL_SIB; a++; }
-        Lexer lx;
-        CSSSelector sel;
-        lex_init(&lx, a, strlen(a));
+    return spec;
+}
+
+/* :not(list) and :has(list).  The list is forgiving only as far as dropping
+ * what cannot match; :not() with an unknown selector is dropped whole. */
+static int add_sub_selector(SimpleSelector* ss, int has, const char* arg, int zero) {
+    LunaSubSel sub;
+    memset(&sub, 0, sizeof sub);
+    sub.has = has;
+    char* text = css_sel_expand_list(arg, strlen(arg));
+    if (!text) return 0;
+    Lexer lx;
+    lex_init(&lx, text, strlen(text));
+    int ok = 1, spec = 0;
+    while (ok) {
         lex_skip_ws(&lx);
-        if (!parse_one_selector(&lx, &sel) || sel.compound_count != 1) return 0;
-        HasSelT* h = &ss->has[ss->has_count];
-        memset(h, 0, sizeof *h);
-        h->rel = rel;
-        const CSSCompound* cmp = &sel.compounds[0];
-        for (int k = 0; k < cmp->part_count; k++) {
-            const CSSSelectorPart* np = &cmp->parts[k];
-            switch (np->type) {
-            case CSS_SEL_TYPE: case CSS_SEL_UNIVERSAL: snprintf(h->type, sizeof h->type, "%s", np->name); break;
-            case CSS_SEL_ID: snprintf(h->id, sizeof h->id, "%s", np->name); break;
-            case CSS_SEL_CLASS:
-                if (h->ncls >= 2) return 0;
-                snprintf(h->cls[h->ncls++], sizeof h->cls[0], "%s", np->name); break;
-            case CSS_SEL_ATTR: case CSS_SEL_ATTR_EQ: case CSS_SEL_ATTR_INCLUDES: case CSS_SEL_ATTR_DASH:
-            case CSS_SEL_ATTR_PREFIX: case CSS_SEL_ATTR_SUFFIX: case CSS_SEL_ATTR_SUBSTR:
-                if (h->has_attr) return 0;
-                h->has_attr = 1;
-                snprintf(h->aname, sizeof h->aname, "%s", np->name);
-                snprintf(h->aval, sizeof h->aval, "%s", np->attr_val);
-                h->aop = np->type == CSS_SEL_ATTR ? 0 : np->type == CSS_SEL_ATTR_EQ ? '=' :
-                         np->type == CSS_SEL_ATTR_INCLUDES ? '~' : np->type == CSS_SEL_ATTR_DASH ? '|' :
-                         np->type == CSS_SEL_ATTR_PREFIX ? '^' : np->type == CSS_SEL_ATTR_SUFFIX ? '$' : '*';
-                break;
-            default: return 0;
+        if (lex_eof(&lx)) break;
+        int lead = LUNA_REL_DESC;
+        if (has) {
+            char c = lex_peek(&lx);
+            if (c == '>' || c == '+' || c == '~') {
+                lead = c == '>' ? LUNA_REL_CHILD : c == '+' ? LUNA_REL_ADJ : LUNA_REL_SIB;
+                lex_advance(&lx);
+                lex_skip_ws(&lx);
             }
         }
-        ss->has_count++;
+        CSSSelector sel;
+        SelChain chain;
+        int sp = -1;
+        if (parse_one_selector(&lx, &sel)) sp = convert_sel_chain(&sel, &chain, has, lead);
+        css_selector_release(&sel);
+        if (sp >= 0) {
+            const SelChain* g = (const SelChain*)rule_array_push(sub.chains, sub.count, &chain, sizeof chain);
+            if (g) { sub.chains = g; sub.count++; } else ok = 0;
+            if (sp > spec) spec = sp;
+        } else if (!has) ok = 0;
+        lex_skip_ws(&lx);
+        if (lex_peek(&lx) == ',') lex_advance(&lx);
+        else if (!lex_eof(&lx)) ok = 0;
     }
-    else if (strcmp(p->name, "is") == 0 || strcmp(p->name, "where") == 0) {
-        /* A one-item list is just that simple selector (.a, #a, tag). */
-        char buf[96] = {0};
-        snprintf(buf, sizeof(buf), "%.*s", (int)(sizeof(buf) - 1), p->pseudo_arg);
-        trim_whitespace(buf);
-        if (!buf[0] || strpbrk(buf, ", >+~[:*()")) return 0;
-        if (buf[0] == '.') {
-            if (ss->sel_class_count >= MAX_SEL_CLASSES) return 0;
-            snprintf(ss->sel_classes[ss->sel_class_count++], sizeof(ss->sel_classes[0]), "%s", buf + 1);
-        } else if (buf[0] == '#') {
-            if (ss->sel_id[0]) return 0;
-            snprintf(ss->sel_id, sizeof(ss->sel_id), "%s", buf + 1);
-        } else {
-            if (ss->sel_type[0]) return 0;
-            snprintf(ss->sel_type, sizeof(ss->sel_type), "%s", buf);
-        }
+    free(text);
+    if (!ok || !sub.count || ss->sub_count == 255) return 0;
+    const LunaSubSel* g = (const LunaSubSel*)rule_array_push(ss->subs, ss->sub_count, &sub, sizeof sub);
+    if (!g) return 0;
+    ss->subs = g;
+    ss->sub_count++;
+    if (!zero) ss->spec += spec;
+    return 1;
+}
+
+static char css_attr_op(CSSSelectorPartType t) {
+    return t == CSS_SEL_ATTR ? 0 : t == CSS_SEL_ATTR_EQ ? '=' : t == CSS_SEL_ATTR_INCLUDES ? '~' :
+           t == CSS_SEL_ATTR_DASH ? '|' : t == CSS_SEL_ATTR_PREFIX ? '^' : t == CSS_SEL_ATTR_SUFFIX ? '$' : '*';
+}
+
+/* Appends one test to a list of them (attrs, nots). */
+static int selector_add_test(const SelTest** list, unsigned char* count, int kind, const char* name, char op, const char* val) {
+    SelTest t = { rule_name_keep(name), rule_name_keep(val), op, (unsigned char)kind };
+    const SelTest* g = *count < 255 ? (const SelTest*)rule_array_push(*list, *count, &t, sizeof t) : NULL;
+    if (!g) return 0;
+    *list = g;
+    (*count)++;
+    return 1;
+}
+
+static int add_nthx(SimpleSelector* ss, int kind, int a, int b) {
+    SelNth t = { kind, a, b };
+    const SelNth* g = ss->nthx_count < 255 ? (const SelNth*)rule_array_push(ss->nthx, ss->nthx_count, &t, sizeof t) : NULL;
+    if (!g) return 0;
+    ss->nthx = g;
+    ss->nthx_count++;
+    return 1;
+}
+
+/* A plain An+B: no "of S" part. */
+static int nth_is_plain(const char* arg) { return !strstr(arg, " of "); }
+
+/* A pseudo-class; the specificity it adds goes to *spec. */
+static int apply_pseudo_class(SimpleSelector* ss, const CSSSelectorPart* p, int* spec) {
+    const char* n = p->name;
+    *spec = 10;
+    if      (strcmp(n, "hover")         == 0) ss->is_hover = 1;
+    else if (strcmp(n, "active")        == 0) ss->is_active = 1;
+    else if (strcmp(n, "focus")         == 0) ss->is_focus = 1;
+    else if (strcmp(n, "focus-visible") == 0) ss->is_focus_visible = 1;
+    else if (strcmp(n, "focus-within")  == 0) ss->is_focus_within = 1;
+    else if (strcmp(n, "first-child") == 0) ss->is_first_child = 1;
+    else if (strcmp(n, "last-child")  == 0) ss->is_last_child = 1;
+    else if (strcmp(n, "only-child")  == 0) { ss->is_first_child = 1; ss->is_last_child = 1; }
+    else if (strcmp(n, "nth-child")   == 0) {
+        int a, b;
+        if (!nth_is_plain(p->pseudo_arg)) return 0;
+        parse_nth_arg(p->pseudo_arg, &a, &b);
+        if (!ss->has_nth) { ss->has_nth = 1; ss->nth_a = a; ss->nth_b = b; }
+        else return add_nthx(ss, 0, a, b);
     }
-    else if (strcmp(p->name, "root") == 0) ss->is_root = 1;
-    else if (strcmp(p->name, "before") == 0 || strcmp(p->name, "after") == 0)
-        return 1; /* converted to generated pseudo-elements by the caller */
+    else if (strcmp(n, "not") == 0) {
+        Lexer lx;
+        CSSSelector sel;
+        *spec = 0;                               /* what its argument adds */
+        lex_init(&lx, p->pseudo_arg, strlen(p->pseudo_arg));
+        lex_skip_ws(&lx);
+        int one = parse_one_selector(&lx, &sel) && sel.compound_count == 1 && sel.compounds[0].part_count == 1 && lex_eof(&lx);
+        if (one) {                               /* one simple selector: tested in place */
+            const CSSSelectorPart* np = &sel.compounds[0].parts[0];
+            unsigned state = 0;
+            int done = 0;
+            switch (np->type) {
+            case CSS_SEL_TYPE: *spec = 1; done = selector_add_test(&ss->nots, &ss->not_count, 0, np->name, 0, ""); break;
+            case CSS_SEL_UNIVERSAL: done = selector_add_test(&ss->nots, &ss->not_count, 0, np->name, 0, ""); break;
+            case CSS_SEL_ID: *spec = 100; done = selector_add_test(&ss->nots, &ss->not_count, 1, np->name, 0, ""); break;
+            case CSS_SEL_CLASS: *spec = 10; done = selector_add_test(&ss->nots, &ss->not_count, 2, np->name, 0, ""); break;
+            case CSS_SEL_PSEUDO_ELEM: break;
+            case CSS_SEL_PSEUDO_CLASS:
+                if (!strcmp(np->name, "focus")) state = LUNA_PS_FOCUS;
+                else if (!strcmp(np->name, "active")) state = LUNA_PS_ACTIVE;
+                else if (!strcmp(np->name, "focus-within")) state = LUNA_PS_FOCUS_WITHIN;
+                else if (!strcmp(np->name, "focus-visible")) state = LUNA_PS_FOCUS_VISIBLE;
+                if (state) { ss->negated_states |= state; *spec = 10; done = 1; }
+                break;
+            default: *spec = 10; done = selector_add_test(&ss->nots, &ss->not_count, 3, np->name, css_attr_op(np->type), np->attr_val);
+            }
+            css_selector_release(&sel);
+            if (done) return 1;
+            *spec = 0;
+        } else css_selector_release(&sel);
+        return add_sub_selector(ss, 0, p->pseudo_arg, p->zero);
+    }
+    else if (strcmp(n, "has") == 0) { *spec = 0; return add_sub_selector(ss, 1, p->pseudo_arg, p->zero); }
+    else if (strcmp(n, "link") == 0 || strcmp(n, "any-link") == 0) ss->pflags |= LUNA_PS_LINK;
+    else if (strcmp(n, "checked") == 0)  ss->pflags |= LUNA_PS_CHECKED;
+    else if (strcmp(n, "disabled") == 0) ss->pflags |= LUNA_PS_DISABLED;
+    else if (strcmp(n, "enabled") == 0)  ss->pflags |= LUNA_PS_ENABLED;
+    else if (strcmp(n, "empty") == 0)    ss->pflags |= LUNA_PS_EMPTY;
+    else if (!strcmp(n, "first-of-type")) return add_nthx(ss, 1, 0, 1);
+    else if (!strcmp(n, "last-of-type"))  return add_nthx(ss, 3, 0, 1);
+    else if (!strcmp(n, "only-of-type"))  return add_nthx(ss, 1, 0, 1) && add_nthx(ss, 3, 0, 1);
+    else if (!strcmp(n, "nth-of-type") || !strcmp(n, "nth-last-child") || !strcmp(n, "nth-last-of-type")) {
+        int a, b;
+        if (!nth_is_plain(p->pseudo_arg)) return 0;
+        parse_nth_arg(p->pseudo_arg, &a, &b);
+        return add_nthx(ss, !strcmp(n, "nth-of-type") ? 1 : !strcmp(n, "nth-last-child") ? 2 : 3, a, b);
+    }
+    else if (strcmp(n, "root") == 0) ss->is_root = 1;
+    else if (strcmp(n, "dir") == 0) return strstr(p->pseudo_arg, "rtl") == NULL;     /* text is laid out ltr */
+    else if (strcmp(n, "before") == 0 || strcmp(n, "after") == 0) *spec = 1; /* made pseudo-elements by the caller */
+    else if (strcmp(n, "scope") == 0) { if (g_selector_compiling) ss->is_scope = 1; else ss->is_root = 1; }
+    else if (g_selector_compiling) {
+        static const char* const known[] = { "target", "defined", "modal", "popover-open", "open", "fullscreen", "visited",
+            "required", "optional", "read-only", "read-write", "placeholder-shown", "indeterminate", "default", "valid",
+            "invalid", "user-valid", "user-invalid", "in-range", "out-of-range", "autofill", "-webkit-autofill", "lang",
+            "target-within", "host", "host-context", "playing", "paused", "muted", "picture-in-picture", "current", "past", "future",
+            "local-link", "blank", "state", "active-view-transition", NULL };
+        for (int i = 0; known[i]; i++) if (!strcmp(n, known[i])) return selector_add_test(&ss->hosts, &ss->host_count, 0, n, 0, p->pseudo_arg);
+        return 0;
+    }
     else return 0;
     return 1;
 }
 
-static void selector_add_attr(SimpleSelector* ss, const CSSSelectorPart* p) {
-    if (ss->attr_count >= 3) { ss->unsupported_pseudo = 1; return; }
-    int i = ss->attr_count++;
-    snprintf(ss->attrs[i].name, sizeof ss->attrs[i].name, "%s", p->name);
-    snprintf(ss->attrs[i].val, sizeof ss->attrs[i].val, "%s", p->attr_val);
-    ss->attrs[i].op = p->type == CSS_SEL_ATTR ? 0 : p->type == CSS_SEL_ATTR_EQ ? '=' :
-                      p->type == CSS_SEL_ATTR_INCLUDES ? '~' : p->type == CSS_SEL_ATTR_DASH ? '|' :
-                      p->type == CSS_SEL_ATTR_PREFIX ? '^' : p->type == CSS_SEL_ATTR_SUFFIX ? '$' : '*';
-}
-
-/* Convert one cssparser.h CSSCompound's type/id/class/structural parts. */
-static void convert_compound_parts(const CSSCompound* cmp, SimpleSelector* ss) {
+/* One compound of cssparser.h's into our matcher's form.  Returns 0 if it can
+ * never match (an unknown pseudo-class). */
+static int convert_compound_parts(const CSSCompound* cmp, SimpleSelector* ss) {
+    memset(ss, 0, sizeof *ss);
+    ss->sel_type = ss->sel_id = "";
+    for (int i = 0; i < MAX_SEL_CLASSES; i++) ss->sel_classes[i] = "";
     for (int pi = 0; pi < cmp->part_count; pi++) {
         const CSSSelectorPart* p = &cmp->parts[pi];
+        int spec = 10, ok = 1;
         switch (p->type) {
-        case CSS_SEL_TYPE:
-            strncpy(ss->sel_type, p->name, sizeof(ss->sel_type) - 1);
+        case CSS_SEL_TYPE: {
+            char lower[64];
+            snprintf(lower, sizeof lower, "%s", p->name);
+            for (char* c = lower; *c; c++) *c = (char)tolower((unsigned char)*c);
+            ss->sel_type = rule_name_keep(lower);
+            spec = 1;
             break;
+        }
         case CSS_SEL_ID:
-            strncpy(ss->sel_id, p->name[0] == '#' ? p->name + 1 : p->name, sizeof(ss->sel_id) - 1);
+            if (ss->sel_id[0] && strcmp(ss->sel_id, p->name)) ok = 0;
+            ss->sel_id = rule_name_keep(p->name);
+            spec = 100;
             break;
         case CSS_SEL_CLASS:
-            if (ss->sel_class_count < MAX_SEL_CLASSES)
-                strncpy(ss->sel_classes[ss->sel_class_count++], p->name, sizeof(ss->sel_classes[0]) - 1);
+            if (ss->sel_class_count < MAX_SEL_CLASSES) {
+                ss->sel_classes[ss->sel_class_count++] = rule_name_keep(p->name);
+                ss->sel_class_mask |= class_bit(p->name, strlen(p->name));
+            } else ok = selector_add_test(&ss->attrs, &ss->attr_count, 3, "class", '~', p->name);
             break;
-        case CSS_SEL_UNIVERSAL:
-            ss->is_universal = 1;
-            break;
-        case CSS_SEL_PSEUDO_CLASS:
-            if      (strcmp(p->name, "hover")         == 0) ss->is_hover = 1;
-            else if (strcmp(p->name, "active")        == 0) ss->is_active = 1;
-            else if (strcmp(p->name, "focus")         == 0) ss->is_focus = 1;
-            else if (strcmp(p->name, "focus-visible") == 0) ss->is_focus_visible = 1;
-            else if (strcmp(p->name, "focus-within")  == 0) ss->is_focus_within = 1;
-            else if (!apply_structural_pseudo(ss, p)) ss->unsupported_pseudo = 1;
-            break;
-        case CSS_SEL_ATTR: case CSS_SEL_ATTR_EQ: case CSS_SEL_ATTR_INCLUDES: case CSS_SEL_ATTR_DASH:
-        case CSS_SEL_ATTR_PREFIX: case CSS_SEL_ATTR_SUFFIX: case CSS_SEL_ATTR_SUBSTR:
-            selector_add_attr(ss, p);
-            break;
-        default: break;
+        case CSS_SEL_UNIVERSAL: ss->is_universal = 1; spec = 0; break;
+        case CSS_SEL_PSEUDO_ELEM: spec = 1; if (g_selector_compiling) ss->unsupported_pseudo = 1; break;
+        case CSS_SEL_PSEUDO_CLASS: ok = apply_pseudo_class(ss, p, &spec); break;
+        default:
+            ok = selector_add_test(&ss->attrs, &ss->attr_count, 3, p->name, css_attr_op(p->type), p->attr_val);
+            ss->attr_mask |= attr_bit(p->name, strlen(p->name));
         }
+        if (!ok) { ss->unsupported_pseudo = 1; return 0; }
+        if (!p->zero) ss->spec += spec;
     }
+    return 1;
 }
 
-/* Convert cssparser.h CSSSelector into our SimpleSelector + pseudo flags. */
-static void convert_selector(const CSSSelector *cs, SimpleSelector *ss,
-                              int *is_hover, int *is_active, int *is_focus,
-                              int *is_focus_visible, int *is_focus_within) {
-    memset(ss, 0, sizeof(*ss));
-    const CSSCompound* cmp = &cs->compounds[cs->compound_count > 0 ? cs->compound_count - 1 : 0];
-    for (int pi = 0; pi < cmp->part_count; pi++) {
-        const CSSSelectorPart *p = &cmp->parts[pi];
-        switch (p->type) {
-        case CSS_SEL_TYPE:
-            strncpy(ss->sel_type, p->name, sizeof(ss->sel_type) - 1);
-            break;
-        case CSS_SEL_ID:
-            /* strip leading '#' if present */
-            strncpy(ss->sel_id, p->name[0] == '#' ? p->name + 1 : p->name, sizeof(ss->sel_id) - 1);
-            break;
-        case CSS_SEL_CLASS:
-            if (ss->sel_class_count < MAX_SEL_CLASSES)
-                strncpy(ss->sel_classes[ss->sel_class_count++], p->name, sizeof(ss->sel_classes[0]) - 1);
-            break;
-        case CSS_SEL_UNIVERSAL:
-            ss->is_universal = 1;
-            break;
-        case CSS_SEL_PSEUDO_CLASS:
-            if      (strcmp(p->name, "hover")        == 0) *is_hover = 1;
-            else if (strcmp(p->name, "active")       == 0) *is_active = 1;
-            else if (strcmp(p->name, "focus-visible") == 0) *is_focus_visible = 1;
-            else if (strcmp(p->name, "focus-within") == 0) *is_focus_within = 1;
-            else if (strcmp(p->name, "focus")        == 0) *is_focus = 1;
-            else if (!apply_structural_pseudo(ss, p)) ss->unsupported_pseudo = 1;
-            break;
-        case CSS_SEL_ATTR: case CSS_SEL_ATTR_EQ: case CSS_SEL_ATTR_INCLUDES: case CSS_SEL_ATTR_DASH:
-        case CSS_SEL_ATTR_PREFIX: case CSS_SEL_ATTR_SUFFIX: case CSS_SEL_ATTR_SUBSTR:
-            selector_add_attr(ss, p);
-            break;
-        default: break;
+/* ── Selectors for scripts ─────────────────────────────────────────────── */
+struct LunaSelector { const char* text; int count; const SelChain* chains; };
+#define LUNA_SELECTOR_SLOTS 1024u
+static LunaSelector g_selectors[LUNA_SELECTOR_SLOTS];
+static RuleArena* g_selector_arena;
+static size_t g_selector_arena_used;
+
+void luna_selector_set_host(LunaPseudoFn host) { g_selector_host = host; }
+
+const LunaSelector* luna_selector_compile(const char* text) {
+    if (!text) return NULL;
+    uint32_t h = 2166136261u;
+    size_t len = 0;
+    for (; text[len]; len++) h = (h ^ (unsigned char)text[len]) * 16777619u;
+    LunaSelector* slot = &g_selectors[(h ^ (h >> 12)) & (LUNA_SELECTOR_SLOTS - 1u)];
+    if (slot->text && !strcmp(slot->text, text)) return slot->count ? slot : NULL;
+    if (g_selector_arena_used > (2u << 20)) {        /* pages that build selectors from data */
+        rule_arena_free(&g_selector_arena);
+        memset(g_selectors, 0, sizeof g_selectors);
+        g_selector_arena_used = 0;
+    }
+    RuleArena* rules = g_rule_arena;
+    g_rule_arena = g_selector_arena;
+    g_selector_compiling = 1;
+    LunaSelector sel;
+    memset(&sel, 0, sizeof sel);
+    char* list = css_sel_expand_list(text, len);
+    Lexer lx;
+    int ok = list && !strchr(text, '{');
+    if (list) lex_init(&lx, list, strlen(list));
+    while (ok) {
+        CSSSelector cs;
+        SelChain chain;
+        lex_skip_ws(&lx);
+        if (lex_eof(&lx)) break;
+        ok = parse_one_selector(&lx, &cs) && convert_sel_chain(&cs, &chain, 0, 0) >= 0;
+        css_selector_release(&cs);
+        if (!ok) break;
+        const SelChain* g = (const SelChain*)rule_array_push(sel.chains, sel.count, &chain, sizeof chain);
+        if (!g) { ok = 0; break; }
+        sel.chains = g;
+        sel.count++;
+        lex_skip_ws(&lx);
+        if (lex_eof(&lx)) break;
+        if (lex_peek(&lx) != ',') ok = 0;
+        lex_advance(&lx);
+    }
+    free(list);
+    if (!ok) sel.count = 0;
+    sel.text = rule_text_keep(text, len);
+    g_selector_compiling = 0;
+    g_selector_arena = g_rule_arena;
+    g_rule_arena = rules;
+    g_selector_arena_used += 1024 + len;
+    *slot = sel;
+    return sel.count ? slot : NULL;
+}
+
+static int selector_matches_any(const LunaSelector* sel, int idx) {
+    for (int i = 0; i < sel->count; i++) if (sel_chain_matches(&sel->chains[i], idx)) return 1;
+    return 0;
+}
+
+int luna_selector_matches(const LunaSelector* sel, int idx, int scope) {
+    if (!sel || idx < 0 || idx >= elem_count || !element_is_sibling(&elements[idx])) return 0;
+    g_selector_scope = scope;
+    return selector_matches_any(sel, idx);
+}
+
+int luna_selector_next(const LunaSelector* sel, int root, int after, int scope) {
+    if (!sel) return -1;
+    luna_kids_sync();
+    g_selector_scope = scope;
+    int i = after >= 0 ? after : root;
+    if (after < 0 && root < 0) {         /* the first connected root */
+        for (i = 0; i < elem_count && (elements[i].parent_idx >= 0 || elements[i].dom_detached); i++) { }
+        if (i >= elem_count) return -1;
+        if (element_is_sibling(&elements[i]) && selector_matches_any(sel, i)) return i;
+    }
+    for (;;) {                           /* the next node in document order */
+        if (g_kid_first[i] >= 0) i = g_kid_first[i];
+        else {
+            while (i != root && elements[i].parent_idx >= 0 && g_kid_next[i] < 0) i = elements[i].parent_idx;
+            if (i == root) return -1;
+            if (elements[i].parent_idx >= 0) i = g_kid_next[i];
+            else {
+                do i++; while (i < elem_count && (elements[i].parent_idx >= 0 || elements[i].dom_detached));
+                if (i >= elem_count) return -1;
+            }
         }
+        if (element_is_sibling(&elements[i]) && selector_matches_any(sel, i)) return i;
     }
 }
 
 /* Whether the selector's result depends on the tree's shape (so a DOM change
  * has to restyle more than the changed subtree). */
 static int selector_is_structural(const SimpleSelector* s) {
-    return s->is_first_child || s->is_last_child || s->has_nth || s->nthx_count || s->has_count ||
-           (s->pflags & (LUNA_PS_EMPTY | LUNA_PS_CHECKED));
+    if (s->is_first_child || s->is_last_child || s->has_nth || s->nthx_count || s->sub_count ||
+        (s->pflags & (LUNA_PS_EMPTY | LUNA_PS_CHECKED))) return 1;
+    return 0;
 }
 
-/* Compute specificity for our internal format (100·id + 10·cls + 1·type).
-   Structural pseudo-classes count as class-level, like real CSS. */
-static int simple_selector_spec(const SimpleSelector *ss) {
-    int spec = (ss->sel_id[0] ? 100 : 0)
-             + ss->sel_class_count * 10
-             + (ss->sel_type[0] ? 1 : 0);
-    if (ss->is_first_child) spec += 10;
-    if (ss->is_last_child)  spec += 10;
-    spec += ss->attr_count * 10;
-    if (ss->has_nth)        spec += 10;
-    /* :not() contributes the specificity of its argument. */
-    for (int i = 0; i < ss->not_count; i++)
-        spec += ss->nots[i].kind == 1 ? 100 : ss->nots[i].kind == 0 ? 1 : 10;
-    spec += ss->nthx_count * 10 + ss->has_count * 10;
-    for (unsigned f = ss->pflags; f; f &= f - 1) spec += 10;
-    for (unsigned f = ss->negated_states; f; f &= f - 1) spec += 10;
-    return spec;
+/* A sibling combinator inside :not() (:has() is tracked on its own). */
+static int selector_sub_reads_siblings(const SimpleSelector* s) {
+    LUNA_FOR_SUB_COMPOUNDS(s, c)
+        if (c->rel == LUNA_REL_ADJ || c->rel == LUNA_REL_SIB || selector_is_structural(c)) return 1;
+    return 0;
 }
 
 /* Ingest one cssparser.h CSSRule into the global css_rules[] array.
@@ -9763,11 +10627,20 @@ static void ingest_parsed_rule(const CSSRule *pr, int media_query) {
        their values depend on the element they end up applying to. */
     char* texts[2][2] = { { NULL, NULL }, { NULL, NULL } };   /* [importance][custom, var] */
     size_t tlen[2][2] = { { 0, 0 }, { 0, 0 } };
+    const char* kept[2][24];
+    int kept_n[2] = { 0, 0 };
     for (int di = 0; di < pr->decl_count; di++) {
         const CSSDeclaration* d = &pr->decls[di];
         int importance = d->important ? 1 : 0;
         template_used[importance] = 1;
         int kind = strncmp(d->property, "--", 2) == 0 ? 0 : d->variable_source ? 1 : -1;
+        if (kind < 0 && g_luna_web_compat) {
+            if (css_value_needs_element(d->property, d->value)) kind = 1;
+            /* a longhand after a kept shorthand has to stay behind it */
+            for (int i = 0; i < kept_n[importance] && kind < 0; i++)
+                if (!strncmp(d->property, kept[importance][i], 4)) kind = 1;
+        }
+        if (kind == 1 && kept_n[importance] < 24) kept[importance][kept_n[importance]++] = d->property;
         if (kind < 0) {
             apply_one_declaration(d->property, d->value, &tmpl[importance]);
             continue;
@@ -9781,7 +10654,6 @@ static void ingest_parsed_rule(const CSSRule *pr, int media_query) {
                                                   d->property, kind == 0 ? ':' : '\x01', raw);
     }
     for (int i = 0; i < 2; i++) {
-        tmpl[i].media_query = media_query;
         tmpl[i].custom_props = rule_text_keep(texts[i][0], tlen[i][0]);
         tmpl[i].var_decls = rule_text_keep(texts[i][1], tlen[i][1]);
         free(texts[i][0]);
@@ -9790,6 +10662,8 @@ static void ingest_parsed_rule(const CSSRule *pr, int media_query) {
 
     for (int importance = 0; importance < 2; importance++) {
       if (!template_used[importance]) continue;
+      const StyleRule* decls = &tmpl[importance];
+      const uint32_t* body = NULL;               /* packed once, for the first selector kept */
       for (int si = 0; si < pr->selector_count && rule_count < MAX_RULES; si++) {
         const CSSSelector *cs = &pr->selectors[si];
         if (cs->compound_count == 0) continue;
@@ -9816,102 +10690,72 @@ static void ingest_parsed_rule(const CSSRule *pr, int media_query) {
             if (pseudo_elem_type == -1) continue; /* drop unsupported pseudo-elements */
         }
 
-        StyleRule rule = tmpl[importance];
-        SimpleSelector anc_tmp[MAX_SEL_ANCESTORS];   /* built here, then kept at exact size */
-        rule.ancestors = anc_tmp;
-        rule.pseudo_elem = pseudo_elem_type;
-        int is_hover = 0, is_active = 0, is_focus = 0, is_fvis = 0, is_fwithin = 0;
+        LunaRule rule;
+        memset(&rule, 0, sizeof rule);
+        rule.media_query = media_query;
+        rule.layer = (short)pr->layer;
+        rule.important = (unsigned char)importance;
+        rule.pseudo_elem = (unsigned char)pseudo_elem_type;
+        rule.custom_props = decls->custom_props;
+        rule.sets_font = decls->has_font_size || (decls->inherit & LUNA_INHERIT_SIZE) || (decls->var_decls && strstr(decls->var_decls, "font"));
+        rule.pseudo_box = pseudo_elem_type &&
+            (decls->has_content || decls->has_bg || decls->has_gradient || decls->has_bg_image ||
+             decls->has_shadow || decls->has_width || decls->has_height || decls->has_animation ||
+             decls->has_border || (decls->has_display && !decls->display_none));
 
-        /* Target = last compound */
-        convert_selector(cs, &rule.target,
-                         &is_hover, &is_active, &is_focus, &is_fvis, &is_fwithin);
-
-        /* Ancestor compounds, stored NEAREST-FIRST (rightmost compound before
-           the target comes first) so match_selector_chain can walk up/back
-           from the target. Each entry records how the compound below it
-           relates to it (descendant/child/sibling combinator). */
-        rule.ancestor_count = 0;
-        for (int ci = cs->compound_count - 2; ci >= 0 && rule.ancestor_count < MAX_SEL_ANCESTORS; ci--) {
-            SimpleSelector *anc = &rule.ancestors[rule.ancestor_count++];
-            memset(anc, 0, sizeof(*anc));
-            switch (cs->compounds[ci + 1].combinator) {
-            case CSS_COMB_CHILD:    anc->rel = LUNA_REL_CHILD; break;
-            case CSS_COMB_ADJACENT: anc->rel = LUNA_REL_ADJ;   break;
-            case CSS_COMB_SIBLING:  anc->rel = LUNA_REL_SIB;   break;
-            default:                anc->rel = LUNA_REL_DESC;  break;
-            }
-            convert_compound_parts(&cs->compounds[ci], anc);
-        }
-
-        rule.is_hover        = is_hover;
-        rule.is_active       = is_active;
-        rule.is_focus        = is_focus && !is_fvis;
-        rule.is_focus_visible = is_fvis;
-        rule.is_focus_within  = is_fwithin;
-
-        /* Specificity: use cssparser.h value scaled to our units */
-        int spec = simple_selector_spec(&rule.target);
-        for (int a = 0; a < rule.ancestor_count; a++)
-            spec += simple_selector_spec(&rule.ancestors[a]);
-        /* Dynamic pseudo-classes have class specificity. State matching is
-           handled separately while applying the sorted rules. */
-        if (is_hover)    spec += 10;
-        if (is_active)   spec += 10;
-        if (is_fvis)     spec += 10;
-        if (is_fwithin)  spec += 10;
-        if (is_focus && !is_fvis) spec += 10;
-        for (int a = 0; a < rule.ancestor_count; a++) {
-            const SimpleSelector* anc = &rule.ancestors[a];
-            if (anc->is_hover)         spec += 10;
-            if (anc->is_active)        spec += 10;
-            if (anc->is_focus)         spec += 10;
-            if (anc->is_focus_visible) spec += 10;
-            if (anc->is_focus_within)  spec += 10;
-        }
-        if (importance) spec += 10000; /* !important beats every normal declaration */
+        /* A selector with something this engine cannot test never matches:
+           there is no reason to keep the rule. */
+        SelChain chain;
+        int spec = convert_sel_chain(cs, &chain, 0, 0);
+        if (spec < 0) continue;
+        rule.target = *chain.target;
+        rule.ancestors = chain.ancestors;
+        rule.ancestor_count = (unsigned char)chain.ancestor_count;
+        /* The target's own states are the rule's: matching its box apart from
+           them tells which rules a state change can switch. */
+        rule.is_hover = rule.target.is_hover;
+        rule.is_active = rule.target.is_active;
+        rule.is_focus = rule.target.is_focus;
+        rule.is_focus_visible = rule.target.is_focus_visible;
+        rule.is_focus_within = rule.target.is_focus_within;
+        rule.target.is_hover = rule.target.is_active = rule.target.is_focus = 0;
+        rule.target.is_focus_visible = rule.target.is_focus_within = 0;
         rule.specificity = spec;
+        rule.pseudo_box = rule.pseudo_box && !rule.is_hover && !rule.is_active && !rule.is_focus;
 
-        /* Store selector string for debugging */
-        snprintf(rule.selector, sizeof(rule.selector) - 1,
-                 "[sel%d]", si);
+        /* Nothing useful to say for an !important block without declarations. */
+        if (!body) body = rule_body_pack(decls);
+        rule.body = body;
+        if (!body) return;
 
         /* html { font-size } sets the size every element inherits, and 1rem */
-        if (rule.has_font_size && rule.ancestor_count == 0 &&
+        if (decls->has_font_size && !media_query && rule.ancestor_count == 0 &&
             (rule.target.is_root || (strcmp(rule.target.sel_type, "html") == 0 && !rule.target.sel_id[0] &&
                                      !rule.target.sel_class_count))) {
-            float root = rule.font_size_rel ? LUNA_REM_PX * rule.font_size : rule.font_size;
+            float root = decls->font_size_rel ? LUNA_REM_PX * decls->font_size : decls->font_size;
             if (root >= 1.0f && root <= 200.0f) g_rem_px = root;
         }
-        selector_note_attrs(&rule.target);
-        if (selector_is_structural(&rule.target)) g_has_structural_selectors = 1;
-        if (rule.target.has_count) g_restyle_has = 1;
-        for (int h = 0; h < rule.target.has_count; h++) {
-            const HasSelT* operand = &rule.target.has[h];
-            if (operand->rel == LUNA_REL_ADJ || operand->rel == LUNA_REL_SIB) {
-                g_restyle_full = 1;
-                selector_note_has(operand);
-            }
-        }
-        for (int a = 0; a < rule.ancestor_count; a++) {
-            const SimpleSelector* an = &rule.ancestors[a];
-            selector_note_attrs(an);
-            if (selector_is_structural(an)) g_has_structural_selectors = 1;
-            if (selector_is_structural(an) || an->rel == LUNA_REL_ADJ || an->rel == LUNA_REL_SIB)
+        for (int a = -1; a < rule.ancestor_count; a++) {
+            const SimpleSelector* c = a < 0 ? &rule.target : &rule.ancestors[a];
+            selector_note_attrs(c);
+            if (selector_is_structural(c)) g_has_structural_selectors = 1;
+            if (selector_sub_reads_siblings(c)) g_restyle_sib_deep = 1;
+            if (a >= 0 && (selector_is_structural(c) || c->rel == LUNA_REL_ADJ || c->rel == LUNA_REL_SIB))
                 g_restyle_sib_deep = 1;
-            if (an->has_count) g_restyle_full = 1;
-            for (int h = 0; h < an->has_count; h++) selector_note_has(&an->has[h]);
+            if (!c->sub_count || !selector_has_has(c)) continue;
+            /* On the target, :has(descendant) only changes the ancestors of what
+             * changed; anything else can restyle boxes elsewhere. */
+            int local = a < 0;
+            for (int i = 0; i < c->sub_count && local; i++)
+                for (int k = 0; k < c->subs[i].count && local; k++)
+                    local = c->subs[i].has && c->subs[i].chains[k].lead != LUNA_REL_ADJ && c->subs[i].chains[k].lead != LUNA_REL_SIB;
+            g_restyle_has = 1;
+            if (!local) { g_restyle_full = 1; selector_note_has_operands(c); }
         }
 
         rule.source_order = rule_count;
         rule.index_bucket = rule_bucket_of(&rule.target);
         if (!luna_ensure_rule_capacity(rule_count + 1)) return;
-        if (rule.ancestor_count > 0) {
-            rule.ancestors = (SimpleSelector*)(void*)rule_text_keep(
-                (const char*)anc_tmp, sizeof(SimpleSelector) * (size_t)rule.ancestor_count);
-            if (!rule.ancestors) return;
-        } else {
-            rule.ancestors = NULL;
-        }
         if (rule.custom_props) g_custom_prop_rules++;
         css_rules[rule_count] = rule;
         rule_count++;
@@ -10016,41 +10860,78 @@ static void ingest_keyframes_from_sheet(const CSSStyleSheet* sheet) {
     }
 }
 
-static float css_media_length(const char* v) {
-    char* end = NULL;
-    float n = strtof(v, &end);
-    while (end && *end == ' ') end++;
-    if (end && (strncmp(end, "em", 2) == 0 || strncmp(end, "rem", 3) == 0)) n *= 16.0f;
+static float css_media_length_unit(const char* v, char** end) {
+    float n = strtof(v, end);
+    if (*end == v) return 0.0f;
+    if (strncmp(*end, "rem", 3) == 0) { n *= 16.0f; *end += 3; }
+    else if (strncmp(*end, "em", 2) == 0) { n *= 16.0f; *end += 2; }
+    else if (strncmp(*end, "px", 2) == 0) *end += 2;
     return n;
+}
+
+/* 600px, 48rem, calc(48rem - .02px). */
+static float css_media_length(const char* v) {
+    char* p = (char*)(uintptr_t)v;
+    int calc = 0;
+    while (*p == ' ') p++;
+    if (strncmp(p, "calc(", 5) == 0) { p += 5; calc = 1; }
+    float sum = css_media_length_unit(p, &p);
+    while (calc && *p) {
+        while (*p == ' ') p++;
+        char op = *p;
+        if (op != '+' && op != '-' && op != '*' && op != '/') break;
+        p++;
+        float x = css_media_length_unit(p, &p);
+        sum = op == '+' ? sum + x : op == '-' ? sum - x : op == '*' ? sum * x : x != 0.0f ? sum / x : sum;
+    }
+    return sum;
 }
 
 /* One media feature, lowercased, without its parentheses:
  * "min-width:667px", "orientation:portrait", "hover", "width>=600px". */
 static int css_media_feature(char* f) {
     char* colon = strchr(f, ':');
-    char op = 0;
-    if (!colon) {                         /* range syntax: width >= 600px */
+    int cmp = 0, strict = 0;              /* -1 max, 0 exact, 1 min */
+    if (!colon && strpbrk(f, "<>=")) {    /* range syntax: width >= 600px, 400px <= width < 600px */
         char* o = strpbrk(f, "<>=");
-        if (o) { op = *o; colon = o; if (o[1] == '=') { *o++ = '\0'; op = (char)(op == '<' ? 'l' : op == '>' ? 'g' : '='); } }
+        char* first = f;
+        char op = *o;
+        int eq = op == '=' || o[1] == '=';
+        *o = '\0';
+        char* rest = o + (op != '=' && eq ? 2 : 1);
+        while (*first == ' ') first++;
+        if (isdigit((unsigned char)*first) || *first == '.' || !strncmp(first, "calc(", 5)) {
+            /* the value comes first: turn it round, then the other half */
+            char* o2 = strpbrk(rest, "<>=");
+            char name[48], turned[128];
+            snprintf(name, sizeof name, "%.*s", (int)(o2 ? (size_t)(o2 - rest) : strlen(rest)), rest);
+            snprintf(turned, sizeof turned, "%s%s%s%s", name, op == '<' ? ">" : op == '>' ? "<" : "", eq ? "=" : "", first);
+            return css_media_feature(turned) && (!o2 || css_media_feature(rest));
+        }
+        cmp = op == '>' ? 1 : op == '<' ? -1 : 0;
+        strict = !eq;
+        colon = o;
+        colon[0] = '\0';
+        while (*rest == ' ') rest++;
+        memmove(o + 1, rest, strlen(rest) + 1);
     }
     char* val = NULL;
-    if (colon) { *colon = '\0'; val = colon + 1; while (*val == ' ' || *val == '=') val++; }
+    if (colon) { *colon = '\0'; val = colon + 1; while (*val == ' ') val++; }
     char* name = f;
     while (*name == ' ') name++;
     for (char* e = name + strlen(name); e > name && e[-1] == ' '; ) *--e = '\0';
     if (val) for (char* e = val + strlen(val); e > val && e[-1] == ' '; ) *--e = '\0';
 
-    int cmp = 0;                          /* -1 max, 0 exact, 1 min */
     if (strncmp(name, "min-", 4) == 0) { cmp = 1; name += 4; }
     else if (strncmp(name, "max-", 4) == 0) { cmp = -1; name += 4; }
-    if (op == '>' || op == 'g') cmp = 1;  /* >= and > treated alike */
-    if (op == '<' || op == 'l') cmp = -1;
 
     float w = (float)window_width, h = (float)window_height;
     if (strcmp(name, "width") == 0 || strcmp(name, "height") == 0 ||
-        strcmp(name, "device-width") == 0 || strcmp(name, "device-height") == 0) {
+        strcmp(name, "device-width") == 0 || strcmp(name, "device-height") == 0 ||
+        strcmp(name, "inline-size") == 0 || strcmp(name, "block-size") == 0) {
         if (!val) return 1;
-        float have = strstr(name, "width") ? w : h, want = css_media_length(val);
+        float have = strstr(name, "width") || name[0] == 'i' ? w : h, want = css_media_length(val);
+        if (strict) return cmp > 0 ? have > want : have < want;
         return cmp > 0 ? have >= want : cmp < 0 ? have <= want : fabsf(have - want) < 0.5f;
     }
     if (strcmp(name, "aspect-ratio") == 0) {
@@ -10083,14 +10964,18 @@ static int css_media_feature(char* f) {
     return 0;                             /* unknown features never match */
 }
 
-/* One query of a list: [not|only] [type] [and (feature)]... */
+/* One query of a list: [not|only] [type] [and|or] [not] (feature)... */
 static int css_media_query(char* q) {
     while (*q == ' ') q++;
     int negate = 0;
-    if (strncmp(q, "not ", 4) == 0) { negate = 1; q += 4; }
+    if (strncmp(q, "not ", 4) == 0) {     /* `not (a) and b` negates the test, `not screen and (a)` the query */
+        char* t = q + 4;
+        while (*t == ' ') t++;
+        if (*t != '(') { negate = 1; q = t; }
+    }
     else if (strncmp(q, "only ", 5) == 0) q += 5;
-    int ok = 1;
-    for (char* p = q; *p && ok; ) {
+    int ok = 1, op = 0, flip = 0;         /* op: 0 and, 1 or */
+    for (char* p = q; *p; ) {
         while (*p == ' ') p++;
         if (*p == '(') {
             char* e = p + 1;
@@ -10098,16 +10983,26 @@ static int css_media_query(char* q) {
             while (*e && depth) { if (*e == '(') depth++; else if (*e == ')') depth--; if (depth) e++; }
             char saved = *e;
             *e = '\0';
-            ok = css_media_feature(p + 1);
+            char* in = p + 1;
+            while (*in == ' ') in++;
+            /* a parenthesis or `not` inside: a condition in parentheses */
+            int v = *in == '(' || strncmp(in, "not ", 4) == 0 || strncmp(in, "not(", 4) == 0 ? css_media_query(in) : css_media_feature(in);
+            if (flip) v = !v;
+            flip = 0;
+            ok = op ? ok || v : ok && v;
             if (!saved) break;
             p = e + 1;
         } else if (strncmp(p, "and", 3) == 0 && (p[3] == ' ' || p[3] == '(')) {
-            p += 3;
+            p += 3; op = 0;
+        } else if (strncmp(p, "or", 2) == 0 && (p[2] == ' ' || p[2] == '(')) {
+            p += 2; op = 1;
+        } else if (strncmp(p, "not", 3) == 0 && (p[3] == ' ' || p[3] == '(')) {
+            p += 3; flip = 1;
         } else if (*p) {
             char* e = p;
             while (*e && *e != ' ' && *e != '(') e++;
             size_t n = (size_t)(e - p);
-            ok = (n == 3 && strncmp(p, "all", 3) == 0) || (n == 6 && strncmp(p, "screen", 6) == 0);
+            ok = ok && ((n == 3 && strncmp(p, "all", 3) == 0) || (n == 6 && strncmp(p, "screen", 6) == 0));
             p = e;
         }
     }
@@ -10119,14 +11014,22 @@ static int css_media_query(char* q) {
 static int css_media_matches(const char* prelude) {
     char query[CSS_MAX_VALUE];
     snprintf(query, sizeof(query), "%s", prelude ? prelude : "");
-    for (char* p = query; *p; ++p) *p = (char)tolower((unsigned char)*p);
-    for (char* q = query; q; ) {
-        char* comma = strchr(q, ',');
-        if (comma) *comma = '\0';
-        if (css_media_query(q)) return 1;
-        q = comma ? comma + 1 : NULL;
+    for (char* p = query; *p; ++p) *p = isspace((unsigned char)*p) ? ' ' : (char)tolower((unsigned char)*p);
+    /* " && " joins the lists of nested groups: every one has to match */
+    for (char* list = query; list; ) {
+        char* next = strstr(list, " && ");
+        if (next) *next = '\0';
+        int any = !*list;
+        for (char* q = list; q && !any; ) {
+            char* comma = strchr(q, ',');
+            if (comma) *comma = '\0';
+            any = css_media_query(q);
+            q = comma ? comma + 1 : NULL;
+        }
+        if (!any) return 0;
+        list = next ? next + 4 : NULL;
     }
-    return 0;
+    return 1;
 }
 
 static int css_keep_media_query(const char* text) {
@@ -10137,7 +11040,9 @@ static int css_keep_media_query(const char* text) {
         g_media_queries = grown;
         g_media_query_cap = cap;
     }
-    const char* saved = rule_text_keep(text, strlen(text));
+    for (int i = g_media_query_count - 1; i >= 0; i--)
+        if (!strcmp(g_media_queries[i].text, text)) return i + 1;
+    const char* saved = *text ? rule_text_keep(text, strlen(text)) : "";
     if (!saved) return -1;
     g_media_queries[g_media_query_count++] = (struct LunaMediaQuery){ saved, css_media_matches(saved) };
     return g_media_query_count;
@@ -10391,7 +11296,8 @@ static size_t css_var_subst(const LunaElement* e, const char* src, size_t sn,
     const char* p = src;
     const char* end = src + sn;
     while (p < end) {
-        if (depth < 8 && end - p >= 4 && memcmp(p, "var(", 4) == 0) {
+        if (end - p >= 4 && memcmp(p, "var(", 4) == 0) {
+            if (depth >= 16 || *missing) { *missing = 1; break; }   /* a cycle: invalid */
             const char* q = p + 4;
             const char* comma = NULL;
             int d = 1;
@@ -10454,26 +11360,102 @@ static void css_vars_from_inline(char** list, size_t* len, const char* style) {
  * applied as one more rule.  A reference that resolves to nothing makes the
  * declaration invalid at computed-value time: it is dropped. */
 static void apply_style_rule(LunaElement* e, const StyleRule* r, int* am);
+/* What such declarations came to, by their substituted text: thousands of
+ * elements share a component's rules and the values of its variables. */
+typedef struct { uint64_t key; uint32_t* body; } VarBody;
+#define LUNA_VAR_BODIES 8192u
+static VarBody g_var_bodies[LUNA_VAR_BODIES];
+
+static void var_bodies_clear(void) {
+    for (unsigned i = 0; i < LUNA_VAR_BODIES; i++) free(g_var_bodies[i].body);
+    memset(g_var_bodies, 0, sizeof g_var_bodies);
+}
+
+/* am NULL: only the font size, as the cascade sets it so far. */
 static void apply_var_decls(LunaElement* e, const char* s, int* am) {
-    StyleRule tmp;
-    memset(&tmp, 0, sizeof(tmp));
-    int any = 0;
+    static char text[65536];
+    size_t o = 0;
+    uint64_t key = UINT64_C(1469598103934665603);
     while (s && *s) {
         const char* nl = strchr(s, '\n');
         if (!nl) nl = s + strlen(s);
         const char* sep = (const char*)memchr(s, '\x01', (size_t)(nl - s));
-        if (sep && sep - s < CSS_MAX_STR) {
-            char prop[CSS_MAX_STR], val[CSS_MAX_VALUE];
+        if (sep && sep - s < CSS_MAX_STR && (am || !strncmp(s, "font", 4)) && o + CSS_MAX_STR + CSS_MAX_VALUE < sizeof text) {
             int missing = 0;
-            memcpy(prop, s, (size_t)(sep - s));
-            prop[sep - s] = '\0';
-            css_var_subst(e, sep + 1, (size_t)(nl - sep - 1), val, sizeof val, 0, &missing);
-            if (!missing) { apply_one_declaration(prop, val, &tmp); any = 1; }
+            size_t at = o;
+            memcpy(text + o, s, (size_t)(sep - s));
+            o += (size_t)(sep - s);
+            text[o++] = '\0';
+            o += css_var_subst(e, sep + 1, (size_t)(nl - sep - 1), text + o, CSS_MAX_VALUE, 0, &missing);
+            text[o++] = '\0';
+            if (missing) o = at;
         }
         s = *nl ? nl + 1 : nl;
     }
-    if (any) apply_style_rule(e, &tmp, am);
-    rule_bg_layers_release(tmp.bg_layers);
+    if (!o) return;
+    for (size_t i = 0; i < o; i++) key = (key ^ (unsigned char)text[i]) * UINT64_C(1099511628211);
+    float env[5] = { g_em_px, g_em_parent_px, g_rem_px, window_width, window_height };
+    uint32_t bits[5];
+    memcpy(bits, env, sizeof bits);
+    for (int i = 0; i < 5; i++) key = (key ^ bits[i]) * UINT64_C(1099511628211), key ^= key >> 31;
+    if (!key) key = 1;
+    VarBody* slot = &g_var_bodies[(key ^ (key >> 23)) & (LUNA_VAR_BODIES - 1u)];
+    LunaRule r;
+    memset(&r, 0, sizeof r);
+    if (slot->key != key) {
+        static StyleRule tmp;
+        memset(&tmp, 0, sizeof tmp);
+        for (size_t i = 0; i < o; ) {
+            const char* prop = text + i;
+            i += strlen(prop) + 1;
+            const char* val = text + i;
+            i += strlen(val) + 1;
+            apply_one_declaration(prop, val, &tmp);
+        }
+        uint32_t n;
+        const uint32_t* words = tmp.bg_layers ? NULL : rule_body_words(&tmp, &n);
+        uint32_t* kept = words ? (uint32_t*)malloc(n * sizeof *words) : NULL;
+        if (!kept) {                     /* owns gradient layers: used once */
+            if (am) apply_style_rule(e, &tmp, am);
+            else if (tmp.has_font_size) e->font_size = tmp.font_size_rel ? g_em_parent_px * tmp.font_size : tmp.font_size;
+            rule_bg_layers_release(tmp.bg_layers);
+            return;
+        }
+        memcpy(kept, words, n * sizeof *words);
+        free(slot->body);
+        slot->key = key;
+        slot->body = kept;
+    }
+    r.body = slot->body;
+    const StyleRule* d = rule_body_open(&r);
+    if (am) apply_style_rule(e, d, am);
+    else if (d->has_font_size) e->font_size = d->font_size_rel ? g_em_parent_px * d->font_size : d->font_size;
+    else if (d->inherit & LUNA_INHERIT_SIZE) e->font_size = g_em_parent_px;
+    rule_body_close(&r);
+}
+
+/* Grid templates: few and shared by many elements, so each is kept once. */
+static const void* grid_keep(const void* data, size_t n) {
+    typedef struct Kept { struct Kept* next; size_t n; } Kept;
+    static Kept* table[64];
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) h = (h ^ ((const unsigned char*)data)[i]) * 16777619u;
+    Kept** head = &table[(h ^ h >> 13) & 63u];
+    for (Kept* k = *head; k; k = k->next) if (k->n == n && !memcmp(k + 1, data, n)) return k + 1;
+    Kept* k = (Kept*)malloc(sizeof *k + n);
+    if (!k) { static const LunaGridTracks none; return &none; }
+    k->next = *head; k->n = n;
+    memcpy(k + 1, data, n);
+    *head = k;
+    return k + 1;
+}
+
+static const LunaGridTracks* grid_tracks_keep(const float* track, const int* type, const float* min, int n) {
+    static LunaGridTracks t;
+    memset(&t, 0, sizeof t);
+    for (int i = 0; i < MAX_GRID_TRACKS; i++) t.type[i] = GRID_TRACK_AUTO;
+    for (int i = 0; i < n; i++) { t.track[i] = track[i]; t.type[i] = type[i]; t.min[i] = min[i]; }
+    return (const LunaGridTracks*)grid_keep(&t, sizeof t);
 }
 
 /* One matched rule's declarations onto an element — the cascade step shared
@@ -10492,6 +11474,34 @@ static void apply_style_rule(LunaElement* e, const StyleRule* r, int* am) {
             trim_whitespace(attr);
             html_attr_get(elements[e->parent_idx].dom_attrs, attr, e->text, sizeof(e->text));
         }
+    }
+    if (r->inherit && e->parent_idx >= 0) {
+        const LunaElement* par = &elements[e->parent_idx];
+        const unsigned b = r->inherit;
+        if (b & LUNA_INHERIT_SIZE) e->font_size = par->font_size;
+        if (b & LUNA_INHERIT_WEIGHT) e->font_bold = par->font_bold;
+        if (b & LUNA_INHERIT_FACE) e->font_face = par->font_face;
+        if (b & LUNA_INHERIT_STYLE) e->font_italic = par->font_italic;
+        if (b & LUNA_INHERIT_LINE) e->line_height = par->line_height;
+        if ((b & LUNA_INHERIT_COLOR) && !e->has_custom_color) { e->t_r = par->t_r; e->t_g = par->t_g; e->t_b = par->t_b; e->t_a = par->t_a; }
+        if (b & LUNA_INHERIT_ALIGN) { e->text_align = par->text_align; e->has_text_align = par->has_text_align; }
+        if (b & LUNA_INHERIT_SPACE) e->white_space = par->white_space;
+        if (b & LUNA_INHERIT_LETTER) { e->letter_spacing = par->letter_spacing; e->letter_spacing_em = 0; }
+        if (b & LUNA_INHERIT_CASE) e->text_transform = par->text_transform;
+        if ((b & LUNA_INHERIT_BG) && !e->has_custom_bg) { e->r = par->r; e->g = par->g; e->b = par->b; e->a = par->a; }
+        if (b & LUNA_INHERIT_RADIUS) { e->border_radius = par->border_radius; memcpy(e->rad_c, par->rad_c, sizeof e->rad_c); }
+    }
+    if (r->has_width) e->width_fit = r->width_fit;
+    if (r->bside_has) {
+        for (int i = 0; i < 4; i++) {
+            const unsigned h = r->bside_has >> i;
+            const LunaSide* f = &r->bside[i];
+            LunaSide* o = &e->bside[i];
+            if (h & 1) o->w = f->w;
+            if (h & 0x10) o->style = f->style;
+            if (h & 0x100) { o->r = f->r; o->g = f->g; o->b = f->b; o->a = f->a; e->bside_has &= ~(0x1000u << i); }
+        }
+        e->bside_has |= r->bside_has;
     }
     if (r->has_bg_reset && !e->has_custom_bg) {
         e->has_bg_image = 0;
@@ -10622,12 +11632,16 @@ static void apply_style_rule(LunaElement* e, const StyleRule* r, int* am) {
     }
     if (r->has_padding) {
         e->padding = r->padding;
+        const int has[4] = { r->has_pad_t, r->has_pad_r, r->has_pad_b, r->has_pad_l };
+        for (int i = 0; i < 4; i++) if (has[i]) { e->edge_pct[4 + i] = r->edge_pct[4 + i]; if (r->edge_pct[4 + i] != 0.0f) e->has_edge_pct = 1; }
         if (r->has_pad_t) e->pad_t = r->pad_t;
         if (r->has_pad_r) e->pad_r = r->pad_r;
         if (r->has_pad_b) e->pad_b = r->pad_b;
         if (r->has_pad_l) e->pad_l = r->pad_l;
     }
     if (r->has_margin) {
+        const int has[4] = { r->has_margin_top, r->has_margin_right, r->has_margin_bottom, r->has_margin_left };
+        for (int i = 0; i < 4; i++) if (has[i]) { e->edge_pct[i] = r->edge_pct[i]; if (r->edge_pct[i] != 0.0f) e->has_edge_pct = 1; }
         if (r->has_margin_top) { am[0] = 1; e->margin_top = r->margin_top; e->margin_top_auto = r->margin_top_auto; }
         if (r->has_margin_right) { am[1] = 1; e->margin_right = r->margin_right; e->margin_right_auto = r->margin_right_auto; }
         if (r->has_margin_bottom) { am[2] = 1; e->margin_bottom = r->margin_bottom; e->margin_bottom_auto = r->margin_bottom_auto; }
@@ -10729,6 +11743,9 @@ static void apply_style_rule(LunaElement* e, const StyleRule* r, int* am) {
         e->display_none = r->display_none;
         e->display_mode = r->display_mode;
         e->inline_level = r->inline_level;
+        e->display_contents = r->display_contents;
+        e->display_kw = r->display_kw;
+        if (r->display_contents) g_has_contents = 1;
     }
     if (r->has_flex_direction) { e->flex_direction = r->flex_direction; e->flex_reverse = r->flex_reverse; }
     if (r->has_justify_content) e->justify_content = r->justify_content;
@@ -10744,23 +11761,28 @@ static void apply_style_rule(LunaElement* e, const StyleRule* r, int* am) {
     if (r->has_flex_basis) {
         e->has_flex_basis = 1;
         e->flex_basis = r->flex_basis;
+        e->flex_basis_pct = r->flex_basis_pct;
         e->flex_basis_auto = r->flex_basis_auto;
     }
-    if (r->has_min_width) {
+    if (r->has_min_width < 0) { e->has_min_width = 0; e->min_width_pct = 0; }
+    else if (r->has_min_width) {
         e->has_min_width = 1;
         e->min_width_pct = r->min_width_pct;
         if (r->min_width_pct) { e->raw_min_width = r->min_width; e->css_min_width = 0.0f; }
         else e->css_min_width = r->min_width;
     }
-    if (r->has_min_height) { e->has_min_height = 1; e->css_min_height = r->min_height; }
-    if (r->has_max_width) {
+    if (r->has_min_height < 0) e->has_min_height = 0;
+    else if (r->has_min_height) { e->has_min_height = 1; e->css_min_height = r->min_height; }
+    if (r->has_max_width < 0) { e->has_max_width = 0; e->max_width_pct = 0; }
+    else if (r->has_max_width) {
         e->has_max_width = 1;
         e->css_max_width = r->max_width;
         e->max_width_pct = r->max_width_pct;
         e->raw_max_width = r->raw_max_width;
         e->raw_max_width_off = r->raw_max_width_off;
     }
-    if (r->has_max_height) {
+    if (r->has_max_height < 0) { e->has_max_height = 0; e->max_height_pct = 0; }
+    else if (r->has_max_height) {
         e->has_max_height = 1;
         e->css_max_height = r->max_height;
         e->max_height_pct = r->max_height_pct;
@@ -10798,41 +11820,25 @@ static void apply_style_rule(LunaElement* e, const StyleRule* r, int* am) {
     }
     if (r->has_grid_template_columns) {
         e->grid_col_count = r->grid_col_count;
-        for (int t = 0; t < r->grid_col_count; t++) {
-            e->grid_col_track[t] = r->grid_col_track[t];
-            e->grid_col_type[t] = r->grid_col_type[t];
-            e->grid_col_min[t] = r->grid_col_min[t];
-        }
+        e->grid_rep_at = r->grid_rep_at; e->grid_rep_n = r->grid_rep_n; e->grid_rep_fit = r->grid_rep_fit;
+        e->grid_cols = grid_tracks_keep(r->grid_col_track, r->grid_col_type, r->grid_col_min, r->grid_col_count);
     }
     if (r->has_grid_template_rows) {
         e->grid_row_count = r->grid_row_count;
-        for (int t = 0; t < r->grid_row_count; t++) {
-            e->grid_row_track[t] = r->grid_row_track[t];
-            e->grid_row_type[t] = r->grid_row_type[t];
-            e->grid_row_min[t] = r->grid_row_min[t];
-        }
+        e->grid_rows = grid_tracks_keep(r->grid_row_track, r->grid_row_type, r->grid_row_min, r->grid_row_count);
     }
     if (r->has_grid_template_areas) {
         e->grid_area_rows = r->grid_area_rows;
         e->grid_area_cols = r->grid_area_cols;
         e->grid_area_rect_count = r->grid_area_rect_count;
-        memcpy(e->grid_area_rects, r->grid_area_rects,
-               (size_t)r->grid_area_rect_count * sizeof(r->grid_area_rects[0]));
+        e->grid_area_rects = (const GridAreaRect*)grid_keep(r->grid_area_rects, (size_t)r->grid_area_rect_count * sizeof(r->grid_area_rects[0]));
         if (!r->has_grid_template_columns && r->grid_area_cols > 0) {
             e->grid_col_count = r->grid_area_cols;
-            for (int t = 0; t < e->grid_col_count; t++) {
-                e->grid_col_track[t] = 1.0f;
-                e->grid_col_type[t] = GRID_TRACK_FR;
-                e->grid_col_min[t] = 0.0f;
-            }
+            e->grid_cols = grid_tracks_keep(NULL, NULL, NULL, 0);        /* all auto */
         }
         if (!r->has_grid_template_rows && r->grid_area_rows > 0) {
             e->grid_row_count = r->grid_area_rows;
-            for (int t = 0; t < e->grid_row_count; t++) {
-                e->grid_row_track[t] = 1.0f;
-                e->grid_row_type[t] = GRID_TRACK_FR;
-                e->grid_row_min[t] = 0.0f;
-            }
+            e->grid_rows = grid_tracks_keep(NULL, NULL, NULL, 0);        /* all auto */
         }
     }
     if (r->has_column_gap) e->grid_col_gap = r->grid_col_gap;
@@ -10850,8 +11856,8 @@ static void apply_style_rule(LunaElement* e, const StyleRule* r, int* am) {
         e->grid_auto_col_type = r->grid_auto_col_type;
         e->grid_auto_col_min = r->grid_auto_col_min;
     }
-    if (r->has_grid_column) { e->has_grid_col = r->grid_col >= 0; e->grid_col = r->grid_col; }
-    if (r->has_grid_row) { e->has_grid_row = r->grid_row >= 0; e->grid_row = r->grid_row; }
+    if (r->has_grid_column) { e->has_grid_col = r->grid_col != -1; e->grid_col = r->grid_col; }
+    if (r->has_grid_row) { e->has_grid_row = r->grid_row != -1; e->grid_row = r->grid_row; }
     if (r->has_grid_column_span) e->grid_col_span = r->grid_col_span;
     if (r->has_grid_row_span) e->grid_row_span = r->grid_row_span;
     if (r->has_grid_area) {
@@ -10864,7 +11870,7 @@ static void apply_style_rule(LunaElement* e, const StyleRule* r, int* am) {
     if (r->has_clip) e->clip_empty = r->clip_empty;
     if (r->has_pointer_events) e->pointer_events_none = r->pointer_events_none;
     if (r->has_text_align)  { e->has_text_align = 1; e->text_align = r->text_align; }
-    if (r->has_valign) e->tbl_valign = r->valign;
+    if (r->has_valign) { e->tbl_valign = r->valign; e->valign_base = r->valign_base; }
     if (r->has_user_select) e->no_select = r->user_select_none;
     if (r->has_tbl_spacing) { e->tbl_spacing = r->tbl_spacing; e->tbl_spacing_set = 1; }
     if (r->has_font_size) {
@@ -10973,7 +11979,6 @@ static void apply_style_rule(LunaElement* e, const StyleRule* r, int* am) {
 
 /* Web-document mode: HTML's default inline boxes and materialized text runs.
  * Off by default so existing Luna UIs keep their all-block layout. */
-static int g_luna_web_compat = 0;
 static int g_luna_quirks = 0;       /* the document has no <!doctype html>: browsers' quirks mode */
 
 static void luna_ua_inline_defaults(LunaElement* e) {
@@ -10986,14 +11991,20 @@ static void luna_ua_inline_defaults(LunaElement* e) {
         "audio","iframe","object","embed","progress","meter",NULL };
     for (int i = 0; inl[i]; i++) if (luna_strcasecmp(e->type, inl[i]) == 0) { e->inline_level = 1; return; }
     for (int i = 0; atomic[i]; i++) if (luna_strcasecmp(e->type, atomic[i]) == 0) { e->inline_level = 2; return; }
+    /* Everything HTML does not make a block is inline, custom elements too. */
+    static const char* const block[] = { "html", "body", "address", "article", "aside", "blockquote", "center", "dd", "details", "dialog",
+        "dir", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header",
+        "hgroup", "hr", "legend", "li", "listing", "main", "menu", "nav", "ol", "optgroup", "option", "p", "plaintext", "pre", "search",
+        "section", "summary", "ul", "xmp", "table", "thead", "tbody", "tfoot", "tr", "td", "th", "caption", "col", "colgroup",
+        "head", "title", "script", "style", "link", "meta", "template", "noscript", "frameset", "frame", NULL };
+    for (int i = 0; block[i]; i++) if (!strcmp(e->type, block[i])) return;
+    e->inline_level = 1;
 }
 
 /* An anonymous text run has no style of its own: it is its parent's text.
  * Selectors like `*` still reach it through the cascade, so the box
  * properties they may have set are put back to a bare inline box. */
-static void anon_text_fixup(LunaElement* e) {
-    const LunaElement* par = (e->parent_idx >= 0 && e->parent_idx < elem_count)
-        ? &elements[e->parent_idx] : NULL;
+static void element_drop_box(LunaElement* e) {
     e->inline_level = 1;
     e->display_mode = DISPLAY_BLOCK;
     e->display_none = 0;
@@ -11020,6 +12031,12 @@ static void anon_text_fixup(LunaElement* e) {
     e->has_css_animation = 0; e->anim_name[0] = '\0';
     e->overflow_x = e->overflow_y = OVERFLOW_VISIBLE;
     e->z_index = 0;
+}
+
+static void anon_text_fixup(LunaElement* e) {
+    const LunaElement* par = (e->parent_idx >= 0 && e->parent_idx < elem_count)
+        ? &elements[e->parent_idx] : NULL;
+    element_drop_box(e);
     if (par) {
         e->font_size = par->font_size; e->font_bold = par->font_bold;
         e->font_face = par->font_face; e->font_italic = par->font_italic;
@@ -11028,11 +12045,13 @@ static void anon_text_fixup(LunaElement* e) {
         e->text_decoration = par->text_decoration;
         e->t_r = par->t_r; e->t_g = par->t_g; e->t_b = par->t_b; e->t_a = par->t_a;
         e->cursor_type = par->cursor_type; e->cursor_pointer = par->cursor_pointer;
+        char open[8];
+        if (!strcmp(par->type, "details") && html_attr_get(par->dom_attrs, "open", open, sizeof open) < 0) e->display_none = 1;
     }
 }
 
-static int style_rule_applies(const StyleRule* r, LunaElement* e) {
-    if (!selector_matches((StyleRule*)r, e)) return 0;
+static int style_rule_applies(LunaRule* r, LunaElement* e) {
+    if (!selector_matches(r, e)) return 0;
     if (r->is_hover  && !e->is_hovered) return 0;
     if (r->is_active && !e->is_active)  return 0;
     if (r->is_focus  && e->id_idx != g_focused_element_idx) return 0;
@@ -11052,7 +12071,7 @@ static void luna_ua_table_defaults(LunaElement* e) {
     else if (!strcmp(t, "td") || !strcmp(t, "th")) {
         e->display_mode = DISPLAY_TABLE_CELL;
         e->pad_t = e->pad_r = e->pad_b = e->pad_l = 1.0f;
-        if (t[1] == 'h') { e->font_bold = 1; e->text_align = 1; e->has_text_align = 1; }
+        if (t[1] == 'h') { e->font_bold = 1; if (!e->has_text_align) { e->text_align = 1; e->has_text_align = 1; } }
     }
     else if (!strcmp(t, "caption")) { e->display_mode = DISPLAY_TABLE_CAPTION; e->text_align = 1; e->has_text_align = 1; }
     else if (!strcmp(t, "col") || !strcmp(t, "colgroup")) { e->display_none = 1; e->display_mode = DISPLAY_NONE; }
@@ -11158,19 +12177,29 @@ static void update_image_intrinsics(LunaElement* e) {
     /* An image with no size of its own is as big as the picture; with one
      * dimension it keeps the picture's proportions.  A decoded picture
      * replaces the alt text. */
-    if (g_luna_web_compat && !strcmp(e->type, "img") && e->has_bg_image && e->bg_image_path[0]) {
+    if (g_luna_web_compat && !strcmp(e->type, "img") && ((e->has_bg_image && e->bg_image_path[0]) || e->dom_attrs)) {
         int nw = 0, nh = 0;
-        GLuint tex = load_or_get_texture(e->bg_image_path);
-        if (tex && tex_cache_dims(tex, &nw, &nh) && nw > 0 && nh > 0) {
-            e->text[0] = '\0';
+        GLuint tex = e->has_bg_image && e->bg_image_path[0] ? load_or_get_texture(e->bg_image_path) : 0;
+        if (tex && tex_cache_dims(tex, &nw, &nh) && nw > 0 && nh > 0) e->text[0] = '\0';
+        else {                       /* not here yet: the attributes give its shape */
+            char v[16];
+            nw = html_attr_get(e->dom_attrs, "width", v, sizeof v) == 1 && !strchr(v, '%') ? atoi(v) : 0;
+            nh = html_attr_get(e->dom_attrs, "height", v, sizeof v) == 1 && !strchr(v, '%') ? atoi(v) : 0;
+        }
+        if (nw > 0 && nh > 0) {
             if (e->pct_w && !e->has_css_height && !e->pct_h) {
                 /* width: 50% / 100% with auto height keeps the picture's proportions */
                 if (!e->has_aspect_ratio) { e->has_aspect_ratio = 1; e->aspect_ratio = (float)nw / (float)nh; }
             } else if (!e->has_css_width && !e->has_css_height) {
                 e->css_width = (float)nw; e->css_height = (float)nh;
                 e->has_css_width = e->has_css_height = 1;
+                if (e->max_width_pct && e->has_max_width) {        /* shrinks with its container */
+                    e->has_css_height = 0;
+                    if (!e->has_aspect_ratio) { e->has_aspect_ratio = 1; e->aspect_ratio = (float)nw / (float)nh; }
+                }
             } else if (e->has_css_width && !e->pct_w && !e->has_css_height) {
-                e->css_height = e->css_width * (float)nh / (float)nw; e->has_css_height = 1;
+                if (e->max_width_pct && e->has_max_width) { if (!e->has_aspect_ratio) { e->has_aspect_ratio = 1; e->aspect_ratio = (float)nw / (float)nh; } }
+                else { e->css_height = e->css_width * (float)nh / (float)nw; e->has_css_height = 1; }
             } else if (e->has_css_height && !e->pct_h && !e->has_css_width) {
                 e->css_width = e->css_height * (float)nw / (float)nh; e->has_css_width = 1;
             }
@@ -11192,6 +12221,39 @@ static int el_is_button_like(const LunaElement* e) {
 }
 
 static float css_ch_width(const LunaElement* e);
+
+/* The used borders.  Four equal sides are the box's border; sides that differ
+ * are painted one by one, and the paddings make room for them. */
+static void element_used_borders(LunaElement* e) {
+    if (!e->bside_has || e->has_custom_border) return;
+    LunaSide u[4];
+    int same = 1;
+    for (int i = 0; i < 4; i++) {
+        const unsigned h = e->bside_has >> i;
+        u[i] = e->bside[i];
+        if (!(h & 1)) u[i].w = 3.0f;
+        if (!(h & 0x10) || !u[i].style) u[i].w = 0.0f;
+        else if (u[i].w > 0.0f) u[i].w = u[i].w < 1.0f ? 1.0f : floorf(u[i].w);
+        if (!(h & 0x100) || (h & 0x1000)) { u[i].r = e->t_r; u[i].g = e->t_g; u[i].b = e->t_b; u[i].a = e->t_a; }
+        if (i && (u[i].w != u[0].w || (u[i].w > 0.0f && (u[i].r != u[0].r || u[i].g != u[0].g || u[i].b != u[0].b || u[i].a != u[0].a)))) same = 0;
+    }
+    e->has_border_top = e->has_border_right = e->has_border_bottom = e->has_border_left = 0;
+    e->border_width = 0.0f;
+    if (same) {
+        e->border_width = u[0].w;
+        e->bd_r = u[0].r; e->bd_g = u[0].g; e->bd_b = u[0].b; e->bd_a = u[0].w > 0.0f ? u[0].a : 0.0f;
+        return;
+    }
+    e->bd_a = 0.0f;
+#define LUNA_USE_SIDE(i, name, pad) do { e->has_border_##name = u[i].w > 0.0f; e->border_##name##_w = u[i].w; \
+        e->border_##name##_r = u[i].r; e->border_##name##_g = u[i].g; e->border_##name##_b = u[i].b; e->border_##name##_a = u[i].a; \
+        e->pad += u[i].w; e->bside_in[i] = u[i].w; } while (0)
+    LUNA_USE_SIDE(0, top, pad_t);
+    LUNA_USE_SIDE(1, right, pad_r);
+    LUNA_USE_SIDE(2, bottom, pad_b);
+    LUNA_USE_SIDE(3, left, pad_l);
+#undef LUNA_USE_SIDE
+}
 
 void update_element_style(LunaElement* e) {
     /* Preserve an unchanged animation timeline across unrelated hover/focus
@@ -11240,7 +12302,11 @@ void update_element_style(LunaElement* e) {
     e->margin_top = e->margin_right = e->margin_bottom = e->margin_left = 0.0f;
     e->margin_top_auto = e->margin_right_auto = e->margin_bottom_auto = e->margin_left_auto = 0;
     e->opacity = 1; e->display_none = 0; e->display_mode = DISPLAY_BLOCK;
-    e->tbl_valign = 0; e->tbl_spacing = 0.0f; e->tbl_spacing_set = 0;
+    memset(e->edge_pct, 0, sizeof e->edge_pct); e->has_edge_pct = 0;
+    e->width_fit = 0;
+    memset(e->bside, 0, sizeof e->bside); e->bside_has = 0; memset(e->bside_in, 0, sizeof e->bside_in);
+    e->display_contents = e->display_kw = 0; e->grid_rep_n = 0; e->flex_basis_pct = 0; e->pct_h_auto = 0;
+    e->tbl_valign = e->valign_base = 0; e->tbl_spacing = 0.0f; e->tbl_spacing_set = 0;
     e->tbl_pad_t0 = e->tbl_pad_b0 = 0.0f;
     e->no_select = (e->parent_idx >= 0 && e->parent_idx < elem_count) ? elements[e->parent_idx].no_select : 0;
     e->css_float = e->css_clear = 0;
@@ -11474,9 +12540,11 @@ void update_element_style(LunaElement* e) {
     int am[4] = { 0, 0, 0, 0 };   /* author margins: top right bottom left */
     if (!g_rule_index_ready) rebuild_rule_index();
     LUNA_SCRATCH(uint64_t, rule_candidates, g_rule_words);
-    build_rule_candidates(e, rule_candidates);
-    {
-        uint64_t bloom = 0;
+    /* No selector reaches a text run: it only inherits (anon_text_fixup). */
+    if (e->anon_text) memset(rule_candidates, 0, sizeof(uint64_t) * (size_t)g_rule_words);
+    else build_rule_candidates(e, rule_candidates);
+    if (!e->anon_text) {
+        uint64_t bloom = g_html.class_bloom;
         int depth = 0;
         for (int p = e->parent_idx; p >= 0 && p < elem_count && depth < 4096; p = elements[p].parent_idx, depth++)
             bloom |= elements[p].class_bloom;
@@ -11504,7 +12572,7 @@ void update_element_style(LunaElement* e) {
             for (int order = rule_candidate_next(rule_candidates, -1);
                  order >= 0;
                  order = rule_candidate_next(rule_candidates, order)) {
-                StyleRule* r = &css_rules[g_rule_order[order]];
+                LunaRule* r = &css_rules[g_rule_order[order]];
                 if (!r->custom_props) continue;
                 css_vars_append(&raw, &rn, r->custom_props, strlen(r->custom_props));
             }
@@ -11554,7 +12622,26 @@ void update_element_style(LunaElement* e) {
         }
     }
 
-    if (g_luna_web_compat) luna_apply_hints(e, am);
+    if (g_luna_web_compat && !strcmp(e->type, "pre")) e->white_space = 2;
+    int hints = g_luna_web_compat;
+    /* em counts from the element's own font size, so that comes first. */
+    g_em_parent_px = e->parent_idx >= 0 && e->parent_idx < elem_count ? elements[e->parent_idx].font_size : g_rem_px;
+    {
+        const float before = e->font_size;
+        for (int order = rule_candidate_next(rule_candidates, -1); order >= 0; order = rule_candidate_next(rule_candidates, order)) {
+            LunaRule* r = &css_rules[g_rule_order[order]];
+            if (!r->sets_font) continue;
+            const StyleRule* d = rule_body_open(r);
+            const char* var_decls = d->var_decls;
+            if (d->has_font_size) e->font_size = d->font_size_rel ? g_em_parent_px * d->font_size : d->font_size;
+            else if (d->inherit & LUNA_INHERIT_SIZE) e->font_size = g_em_parent_px;
+            rule_body_close(r);
+            if (var_decls && strstr(var_decls, "font")) apply_var_decls(e, var_decls, NULL);
+        }
+        if (e->has_inline_style && strstr(element_inline_style(e), "font")) apply_element_inline_style(e, NULL);
+        g_em_px = e->font_size;
+        e->font_size = before;
+    }
     if (g_luna_web_compat && e->dom_attrs && !strcmp(e->type, "img")) {   /* <img src> is the box's image */
         char src[4096], key[sizeof e->bg_image_path];
         if (extract_html_attr(e->dom_attrs, "src", src, sizeof src) && src[0]) {
@@ -11571,18 +12658,31 @@ void update_element_style(LunaElement* e) {
     for (int order = rule_candidate_next(rule_candidates, -1);
          order >= 0;
          order = rule_candidate_next(rule_candidates, order)) {
-        StyleRule* r = &css_rules[g_rule_order[order]];
-        apply_style_rule(e, r, am);
-        if (r->var_decls) apply_var_decls(e, r->var_decls, am);
+        LunaRule* r = &css_rules[g_rule_order[order]];
+        if (hints && r->layer != CSS_LAYER_UA) { hints = 0; luna_apply_hints(e, am); }
+        const StyleRule* decls = rule_body_open(r);
+        const char* var_decls = decls->var_decls;
+        apply_style_rule(e, decls, am);
+        rule_body_close(r);
+        if (var_decls) apply_var_decls(e, var_decls, am);
     }
 
+    if (hints) luna_apply_hints(e, am);
     /* style="" is the last and strongest declaration block. */
     apply_element_inline_style(e, am);
+    element_used_borders(e);
+    if (g_luna_web_compat && e->display_mode == DISPLAY_BLOCK && !e->display_none && !strcmp(e->type, "table")) e->display_mode = DISPLAY_TABLE;
+    if (e->has_edge_pct) {
+        const float px[8] = { e->margin_top, e->margin_right, e->margin_bottom, e->margin_left, e->pad_t, e->pad_r, e->pad_b, e->pad_l };
+        memcpy(e->edge_px, px, sizeof px);
+    }
+    g_em_px = g_em_parent_px = LUNA_REM_PX;
 
     /* An inline <svg> is a picture of its markup, scaled to its box. */
     if (e->svg_src > 0) {
         char token[256];
-        if (luna_svg_picture_path(e->svg_src, e->t_r, e->t_g, e->t_b, token, sizeof token)) {
+        const float dpr = e->pct_w || e->pct_h ? 0.0f : text_device_scale();
+        if (luna_svg_picture_path(e->svg_src, e->t_r, e->t_g, e->t_b, (int)(e->w * dpr + 0.5f), (int)(e->h * dpr + 0.5f), token, sizeof token)) {
             if (strcmp(e->bg_image_path, token)) e->bg_image_tex = 0;
             e->has_bg_image = 1;
             e->mask_tint = 0;
@@ -11652,6 +12752,12 @@ void update_element_style(LunaElement* e) {
     /* ::before/::after must not steal clicks; style reset clears the flag. */
     if (e->generated_pseudo) e->pointer_events_none = 1;
     if (e->anon_text) anon_text_fixup(e);
+    else if (e->display_contents) { int kw = e->display_kw; element_drop_box(e); e->display_kw = kw; }
+    if (g_luna_web_compat && e->parent_idx >= 0 && e->parent_idx < elem_count && !strcmp(elements[e->parent_idx].type, "details") &&
+        strcmp(e->type, "summary")) {               /* a closed one hides its content whatever `display` that has */
+        char open[8];
+        if (html_attr_get(elements[e->parent_idx].dom_attrs, "open", open, sizeof open) < 0) e->display_none = 1;
+    }
     if (e->z_override_valid) e->z_index = e->z_override;
     if (prev_scroll_activity != (e->scroll_smooth || e->scroll_snap_type) ||
         prev_css_activity != (e->has_css_animation && e->anim_name[0] && !e->anim_finished))
@@ -11685,7 +12791,8 @@ static int layout_style_changed(const LunaElement* a, const LunaElement* b) {
 
     LUNA_LAYOUT_DIFF(has_css_width); LUNA_LAYOUT_DIFF(has_css_height);
     LUNA_LAYOUT_DIFF(css_width); LUNA_LAYOUT_DIFF(css_height);
-    LUNA_LAYOUT_DIFF(pct_w); LUNA_LAYOUT_DIFF(pct_h);
+    LUNA_LAYOUT_DIFF(pct_w);
+    if ((a->pct_h || a->pct_h_auto) != (b->pct_h || b->pct_h_auto)) return 1;
     LUNA_LAYOUT_DIFF(raw_w); LUNA_LAYOUT_DIFF(raw_h);
     LUNA_LAYOUT_DIFF(width_has_cap); LUNA_LAYOUT_DIFF(width_cap);
     LUNA_LAYOUT_DIFF(raw_w_off); LUNA_LAYOUT_DIFF(raw_h_off);
@@ -11712,11 +12819,11 @@ static int layout_style_changed(const LunaElement* a, const LunaElement* b) {
     LUNA_LAYOUT_DIFF(align_self); LUNA_LAYOUT_DIFF(justify_self);
     LUNA_LAYOUT_DIFF(flex_gap); LUNA_LAYOUT_DIFF(flex_grow);
     LUNA_LAYOUT_DIFF(flex_shrink); LUNA_LAYOUT_DIFF(flex_basis);
+    LUNA_LAYOUT_DIFF(flex_basis_pct); LUNA_LAYOUT_DIFF(grid_rep_n); LUNA_LAYOUT_DIFF(display_contents);
     LUNA_LAYOUT_DIFF(has_flex_basis); LUNA_LAYOUT_DIFF(flex_basis_auto);
 
     LUNA_LAYOUT_DIFF(grid_col_count); LUNA_LAYOUT_DIFF(grid_row_count);
-    LUNA_LAYOUT_MEM(grid_col_track); LUNA_LAYOUT_MEM(grid_col_type); LUNA_LAYOUT_MEM(grid_col_min);
-    LUNA_LAYOUT_MEM(grid_row_track); LUNA_LAYOUT_MEM(grid_row_type); LUNA_LAYOUT_MEM(grid_row_min);
+    if (a->grid_cols != b->grid_cols || a->grid_rows != b->grid_rows) return 1;
     LUNA_LAYOUT_DIFF(grid_col_gap); LUNA_LAYOUT_DIFF(grid_row_gap);
     LUNA_LAYOUT_DIFF(grid_auto_flow);
     LUNA_LAYOUT_DIFF(grid_auto_row_track); LUNA_LAYOUT_DIFF(grid_auto_col_track);
@@ -11809,7 +12916,7 @@ static void generate_pseudo_elements_for(const unsigned char* only) {
         for (int order = rule_candidate_next(candidates, -1);
              order >= 0 && elem_count < MAX_ELEMENTS;
              order = rule_candidate_next(candidates, order)) {
-            StyleRule* r = &css_rules[g_rule_order[order]];
+            LunaRule* r = &css_rules[g_rule_order[order]];
             if (have[ei] & (1u << (r->pseudo_elem & 7))) continue;
 
             if (!selector_matches_pseudo(r, host)) continue;
@@ -12036,6 +13143,34 @@ static void web_text_run(int parent, const char* start, const char* end, int* pe
     if (!start || !end || end <= start || parent < 0 || parent >= elem_count) return;
     char buf[LUNA_UI_TEXT_CAP];
     const char* p = start;
+    int pre = 0;
+    for (int a = parent; a >= 0 && !pre; a = elements[a].parent_idx)
+        pre = !strcmp(elements[a].type, "pre") || elements[a].white_space >= 2;
+    if (pre && !strcmp(elements[parent].type, "pre") && luna_first_kid(parent) < 0) {
+        if (*p == '\r') p++;
+        if (p < end && *p == '\n') p++;          /* the line feed right after <pre> */
+    }
+    while (pre && p < end && elem_count < MAX_ELEMENTS) {
+        size_t n = 0;
+        while (p < end && n < sizeof buf - 9) {
+            if (*p == '\r') { p++; continue; }
+            if (*p == '\t') { do buf[n++] = ' '; while (n % 8 && n < sizeof buf - 9); p++; continue; }
+            if (*p == '&' && n > sizeof buf - 40) break;    /* an entity stays whole */
+            buf[n++] = *p++;
+        }
+        if (p < end) while (n > 0 && ((unsigned char)*p & 0xC0) == 0x80) { p--; n--; }
+        buf[n] = '\0';
+        decode_html_entities(buf);
+        int idx = buf[0] ? luna_dom_create_text(buf) : -1;
+        if (idx < 0) return;
+        LunaElement* t = &elements[idx];
+        t->parent_idx = parent;
+        t->dom_detached = 0;
+        update_element_style(t);
+        t->cur_r = t->r; t->cur_g = t->g; t->cur_b = t->b; t->cur_a = t->a;
+        *pending_ws = 0;
+    }
+    if (pre) return;
     int lead = isspace((unsigned char)*p);
     while (p < end && isspace((unsigned char)*p)) p++;
     if (p >= end) { *pending_ws = 1; return; }
@@ -12103,11 +13238,12 @@ static void parse_html_into(const char* html, int root_parent) {
 static void parse_html_markup(const char* html, int root_parent) {
     g_dom_struct_ver++;
     int first_new = elem_count;
-    int parent_stack[64];
+    int parent_stack[512];                      /* open elements */
     int stack_ptr = 0;
     int current_parent = root_parent;
     const char* p = html;
     int pending_ws = 0;
+    const char* resume = NULL;                  /* where to go on after an implied tag */
     dom_uid_stale_from(first_new);
     if (root_parent == -1) {            /* quirks mode = no doctype before the first element */
         const char* q = html;
@@ -12203,13 +13339,15 @@ static void parse_html_markup(const char* html, int root_parent) {
             else if (!strcmp(type, "dt") || !strcmp(type, "dd")) { implicit = "definition"; boundary = "dl"; }
             else if (!strcmp(type, "td") || !strcmp(type, "th")) { implicit = "cell"; boundary = "tr"; }
             else if (!strcmp(type, "tr")) { implicit = "tr"; boundary = "table"; }
+            else if (!strcmp(type, "tbody") || !strcmp(type, "thead") || !strcmp(type, "tfoot")) { implicit = "section"; boundary = "table"; }
             else if (!strcmp(type, "option")) { implicit = "option"; boundary = "select"; }
             if (implicit) {
                 for (int i = stack_ptr - 1; i >= 0; --i) {
                     int idx = parent_stack[i];
                     if (idx < 0) continue;
                     const char* open = elements[idx].type;
-                    int match = !strcmp(open, implicit) ||
+                    int match = (!strcmp(implicit, "section") ? !strcmp(open, "tbody") || !strcmp(open, "thead") || !strcmp(open, "tfoot")
+                                                              : !strcmp(open, implicit)) ||
                         (!strcmp(implicit, "definition") && (!strcmp(open, "dt") || !strcmp(open, "dd"))) ||
                         (!strcmp(implicit, "cell") && (!strcmp(open, "td") || !strcmp(open, "th")));
                     if (match) { stack_ptr = i; break; }
@@ -12234,6 +13372,12 @@ static void parse_html_markup(const char* html, int root_parent) {
                 }
             }
             current_parent = stack_ptr > 0 ? parent_stack[stack_ptr - 1] : root_parent;
+            /* rows directly in a table get the <tbody> that HTML implies */
+            if (!strcmp(type, "tr") && stack_ptr > 0 && current_parent >= 0 && !strcmp(elements[current_parent].type, "table")) {
+                resume = tag_start;
+                p = "<tbody>";
+                continue;
+            }
         }
 
         if (luna_strcasecmp(type, "link") == 0) {
@@ -12310,6 +13454,7 @@ static void parse_html_markup(const char* html, int root_parent) {
                 strncpy(elements[bi].type, "body", sizeof(elements[bi].type) - 1);
                 elements[bi].dom_uid = ++g_dom_uid_seq;
                 elements[bi].dom_attrs = dom_attrs_from_tag(tag_buf);
+                element_attrs_updated(&elements[bi]);
                 char bcls[LUNA_CLASS_CAP] = {0};
                 extract_html_attr(tag_buf, "class", bcls, sizeof(bcls));
                 snprintf(elements[bi].class_name, sizeof(elements[bi].class_name), "%s", bcls);
@@ -12332,11 +13477,11 @@ static void parse_html_markup(const char* html, int root_parent) {
                 elements[bi].w = window_width; elements[bi].h = window_height;
                 elements[bi].cur_r = elements[bi].r; elements[bi].cur_g = elements[bi].g;
                 elements[bi].cur_b = elements[bi].b; elements[bi].cur_a = elements[bi].a;
-                if (stack_ptr < 63) {
+                if (stack_ptr < 511) {
                     parent_stack[stack_ptr++] = bi;
                     current_parent = bi;
                 }
-            } else if (existing != -1 && stack_ptr < 63) {
+            } else if (existing != -1 && stack_ptr < 511) {
                 parent_stack[stack_ptr++] = existing;
                 current_parent = existing;
             }
@@ -12375,7 +13520,7 @@ static void parse_html_markup(const char* html, int root_parent) {
                 luna_strcasecmp(type, "html") != 0 && luna_strcasecmp(type, "head") != 0 &&
                 luna_strcasecmp(type, "body") != 0) {
                 // Need to push so close tag pops correctly
-                if (stack_ptr < 63) parent_stack[stack_ptr++] = -1;
+                if (stack_ptr < 511) parent_stack[stack_ptr++] = -1;
             }
             p = tag_end + 1;
             continue;
@@ -12455,12 +13600,16 @@ static void parse_html_markup(const char* html, int root_parent) {
         /* Web mode keeps text on the element only when it is the element's
            whole content; otherwise it is a run among its children (or, after
            a void element, among its siblings). */
-        int web_run = 0;
+        int web_run = 0, text_ws = 0;                     /* 1: before the text, 2: after it */
         if (g_luna_web_compat && next_tag && !dom_raw) {
             size_t tl = strlen(type);
             int own_close = next_tag[1] == '/' && strncasecmp(next_tag + 2, type, tl) == 0 &&
                             (next_tag[2 + tl] == '>' || isspace((unsigned char)next_tag[2 + tl]));
-            web_run = is_void_element(type) || is_self_closing || !own_close ||
+            int pre = !strcmp(type, "pre");
+            for (int a = current_parent; a >= 0 && !pre && own_close; a = elements[a].parent_idx)
+                pre = !strcmp(elements[a].type, "pre") || elements[a].white_space >= 2;
+            if (!strcmp(type, "textarea") || !strcmp(type, "option")) pre = 0;
+            web_run = is_void_element(type) || is_self_closing || !own_close || pre ||
                       (int)(next_tag - tag_end - 1) >= (int)sizeof(text) - 1;
         }
         if (next_tag && !web_run && !dom_raw) {
@@ -12468,6 +13617,8 @@ static void parse_html_markup(const char* html, int root_parent) {
             if (text_len > 0 && text_len < (int)sizeof(text) - 1) {
                 strncpy(text, tag_end + 1, text_len);
                 text[text_len] = '\0';
+                if (g_luna_web_compat && isspace((unsigned char)text[0])) text_ws |= 1;
+                if (g_luna_web_compat && isspace((unsigned char)text[text_len - 1])) text_ws |= 2;
                 trim_whitespace(text);
                 decode_html_entities(text);
             }
@@ -12494,6 +13645,7 @@ static void parse_html_markup(const char* html, int root_parent) {
         snprintf(e.id, sizeof(e.id), "%s", id);
         snprintf(e.text, sizeof(e.text), "%s", text);
         e.direct_text_before_children = text[0] != '\0';
+        e.ws_lead = text_ws & 1;
         if (onclick_expr[0]) parse_onclick_expr(onclick_expr, e.onclick, (int)sizeof(e.onclick));
         if (data_tab[0]) snprintf(e.data_tab, sizeof(e.data_tab), "%s", data_tab);
         if (style_attr[0]) element_set_inline_style(&e, style_attr);
@@ -12544,6 +13696,7 @@ static void parse_html_markup(const char* html, int root_parent) {
 
         if (!luna_ensure_element_capacity(elem_count + 1)) break;
         e.dom_attrs = dom_attrs_from_tag(tag_buf);
+        element_attrs_updated(&e);
         if (dom_raw) {
             size_t n = (size_t)(raw_end - tag_end - 1);
             e.dom_raw_text = (char*)malloc(n + 1);
@@ -12569,12 +13722,14 @@ static void parse_html_markup(const char* html, int root_parent) {
         ne->cur_bd_r = ne->bd_r; ne->cur_bd_g = ne->bd_g;
         ne->cur_bd_b = ne->bd_b; ne->cur_bd_a = ne->bd_a;
 
-        if (!dom_raw && !is_void_element(type) && !is_self_closing && stack_ptr < 63) {
+        if (!dom_raw && !is_void_element(type) && !is_self_closing && stack_ptr < 511) {
             parent_stack[stack_ptr++] = elem_count;
             current_parent = elem_count;
         }
         elem_count++;
         p = dom_raw ? raw_after : tag_end + 1;
+        if (resume) { p = resume; resume = NULL; }
+        if ((text_ws & 2) && text[0] && ne->inline_level == 1) pending_ws = 1;
         if (web_run && next_tag) web_text_run(current_parent, tag_end + 1, next_tag, &pending_ws);
     }
 
@@ -12660,182 +13815,6 @@ static float resolved_max_height(const LunaElement* e, float containing_height) 
         : e->css_max_height;
     if (css_h < 0.0f) css_h = 0.0f;
     return css_outer_height(e, css_h);
-}
-
-/* Outer main-axis size of a flex item in a row container (used while packing
- * wrap lines during intrinsic height).  Mirrors flex_main_size's width path
- * without depending on it — that helper is defined later and calls us. */
-static float flow_row_item_main(const LunaElement* ch) {
-    float size;
-    /* flex-basis and width name the box-sizing box; lines pack border boxes.
-     * Taking a content-box width as the outer size fitted one card too many
-     * per line, so the measured height came up a row short. */
-    if (ch->has_flex_basis && !ch->flex_basis_auto)
-        size = css_outer_width(ch, ch->flex_basis);
-    else if (ch->has_css_width && !ch->pct_w)
-        size = css_outer_width(ch, ch->css_width);
-    else if (ch->w > 0.0f)
-        size = ch->w;
-    else
-        size = 40.0f; /* last-resort; wrap measure prefers definite widths */
-    float min_w = css_outer_width(ch, ch->css_min_width);
-    if (ch->has_min_width && size < min_w) size = min_w;
-    if (ch->has_max_width && !ch->max_width_pct && size > ch->css_max_width)
-        size = ch->css_max_width;
-    return size + ch->margin_left + ch->margin_right;
-}
-
-/* Intrinsic block-size for an auto-height grid.  A grid is not a vertical
- * stack of every child: auto-placed items sharing a row contribute the maximum
- * row height, not the sum of both cells.  Treating it as a block column made
- * two-column grids roughly twice as tall and broke centered dialogs. */
-static float intrinsic_grid_content_height(LunaElement* grid,
-                                           const int* kids,
-                                           const float* kid_h,
-                                           int n) {
-    float row_h[MAX_GRID_AREA_ROWS] = {0};
-    unsigned char occupied[MAX_GRID_AREA_ROWS][MAX_GRID_AREA_COLS] = {{0}};
-
-    int cols = grid->grid_col_count;
-    int rows = grid->grid_row_count;
-    if (cols < 1) cols = grid->grid_area_cols;
-    if (rows < 1) rows = grid->grid_area_rows;
-    if (cols < 1) cols = 1;
-    if (rows < 1) rows = 1;
-    if (cols > MAX_GRID_AREA_COLS) cols = MAX_GRID_AREA_COLS;
-    if (rows > MAX_GRID_AREA_ROWS) rows = MAX_GRID_AREA_ROWS;
-
-    /* Definite row tracks establish an intrinsic minimum.  fr tracks in an
-     * indefinite block axis behave like max-content tracks here. */
-    for (int r = 0; r < rows; r++) {
-        if (r < grid->grid_row_count) {
-            if (grid->grid_row_type[r] == GRID_TRACK_PX)
-                row_h[r] = grid->grid_row_track[r];
-            else if (grid->grid_row_type[r] == GRID_TRACK_MINMAX)
-                row_h[r] = grid->grid_row_min[r];
-        } else if (grid->has_grid_auto_rows) {
-            if (grid->grid_auto_row_type == GRID_TRACK_PX)
-                row_h[r] = grid->grid_auto_row_track;
-            else if (grid->grid_auto_row_type == GRID_TRACK_MINMAX)
-                row_h[r] = grid->grid_auto_row_min;
-        }
-    }
-
-    int col_flow = (grid->grid_auto_flow & GRID_AUTO_FLOW_COLUMN) != 0;
-    int cursor_col = 0, cursor_row = 0;
-    int used_rows = rows;
-    float row_gap = grid->grid_row_gap > 0.0f ? grid->grid_row_gap : grid->flex_gap;
-
-    for (int k = 0; k < n; k++) {
-        LunaElement* ch = &elements[kids[k]];
-        int cspan = ch->grid_col_span > 0 ? ch->grid_col_span : 1;
-        int rspan = ch->grid_row_span > 0 ? ch->grid_row_span : 1;
-        if (cspan > MAX_GRID_AREA_COLS) cspan = MAX_GRID_AREA_COLS;
-        if (rspan > MAX_GRID_AREA_ROWS) rspan = MAX_GRID_AREA_ROWS;
-
-        int gc = ch->has_grid_col ? ch->grid_col : -1;
-        int gr = ch->has_grid_row ? ch->grid_row : -1;
-        if (ch->has_grid_area && ch->grid_area_name[0])
-            grid_area_lookup(grid, ch->grid_area_name, &gc, &gr, &cspan, &rspan);
-
-        if (gc < 0 || gr < 0) {
-            int found = 0;
-            int start = col_flow
-                ? cursor_col * MAX_GRID_AREA_ROWS + cursor_row
-                : cursor_row * cols + cursor_col;
-            int limit = MAX_GRID_AREA_ROWS * MAX_GRID_AREA_COLS;
-            for (int step = 0; step < limit; step++) {
-                int pos = start + step;
-                int tr, tc;
-                if (col_flow) {
-                    tc = pos / MAX_GRID_AREA_ROWS;
-                    tr = pos % MAX_GRID_AREA_ROWS;
-                } else {
-                    tr = pos / cols;
-                    tc = pos % cols;
-                }
-                if (tr < 0 || tc < 0 || tr + rspan > MAX_GRID_AREA_ROWS ||
-                    tc + cspan > MAX_GRID_AREA_COLS) continue;
-                if (!col_flow && tc + cspan > cols) continue;
-                if (ch->has_grid_col && tc != ch->grid_col) continue;
-                if (ch->has_grid_row && tr != ch->grid_row) continue;
-                int free_cell = 1;
-                for (int rr = tr; rr < tr + rspan && free_cell; rr++)
-                    for (int cc = tc; cc < tc + cspan; cc++)
-                        if (occupied[rr][cc]) { free_cell = 0; break; }
-                if (!free_cell) continue;
-                gc = tc; gr = tr; found = 1;
-                break;
-            }
-            if (!found) continue;
-        }
-
-        if (gc < 0) gc = 0;
-        if (gr < 0) gr = 0;
-        if (gc >= MAX_GRID_AREA_COLS || gr >= MAX_GRID_AREA_ROWS) continue;
-        if (gc + cspan > MAX_GRID_AREA_COLS) cspan = MAX_GRID_AREA_COLS - gc;
-        if (gr + rspan > MAX_GRID_AREA_ROWS) rspan = MAX_GRID_AREA_ROWS - gr;
-
-        for (int rr = gr; rr < gr + rspan; rr++)
-            for (int cc = gc; cc < gc + cspan; cc++)
-                occupied[rr][cc] = 1;
-
-        if (col_flow) {
-            cursor_row = gr + rspan;
-            cursor_col = gc;
-            if (cursor_row >= rows) { cursor_row = 0; cursor_col = gc + cspan; }
-        } else {
-            cursor_col = gc + cspan;
-            cursor_row = gr;
-            if (cursor_col >= cols) { cursor_col = 0; cursor_row = gr + rspan; }
-        }
-
-        if (gr + rspan > used_rows) used_rows = gr + rspan;
-        if (used_rows > MAX_GRID_AREA_ROWS) used_rows = MAX_GRID_AREA_ROWS;
-
-        /* Initialize newly-created implicit row tracks. */
-        for (int rr = rows; rr < used_rows; rr++) {
-            if (grid->has_grid_auto_rows) {
-                if (grid->grid_auto_row_type == GRID_TRACK_PX)
-                    row_h[rr] = grid->grid_auto_row_track;
-                else if (grid->grid_auto_row_type == GRID_TRACK_MINMAX)
-                    row_h[rr] = grid->grid_auto_row_min;
-            }
-        }
-        if (used_rows > rows) rows = used_rows;
-
-        float have = row_gap * (float)(rspan > 0 ? rspan - 1 : 0);
-        for (int rr = gr; rr < gr + rspan; rr++) have += row_h[rr];
-        if (kid_h[k] > have) {
-            float extra = kid_h[k] - have;
-            int grow_rows = 0;
-            for (int rr = gr; rr < gr + rspan; rr++) {
-                int fixed = (rr < grid->grid_row_count &&
-                             grid->grid_row_type[rr] == GRID_TRACK_PX) ||
-                            (rr >= grid->grid_row_count && grid->has_grid_auto_rows &&
-                             grid->grid_auto_row_type == GRID_TRACK_PX);
-                if (!fixed) grow_rows++;
-            }
-            if (grow_rows == 0 && rspan == 1) {
-                /* A single fixed track remains fixed; content may overflow it. */
-            } else {
-                if (grow_rows == 0) grow_rows = rspan;
-                float add = extra / (float)grow_rows;
-                for (int rr = gr; rr < gr + rspan; rr++) {
-                    int fixed = (rr < grid->grid_row_count &&
-                                 grid->grid_row_type[rr] == GRID_TRACK_PX) ||
-                                (rr >= grid->grid_row_count && grid->has_grid_auto_rows &&
-                                 grid->grid_auto_row_type == GRID_TRACK_PX);
-                    if (!fixed || grow_rows == rspan) row_h[rr] += add;
-                }
-            }
-        }
-    }
-
-    if (used_rows < 1) used_rows = 1;
-    float total = row_gap * (float)(used_rows > 1 ? used_rows - 1 : 0);
-    for (int r = 0; r < used_rows; r++) total += row_h[r];
-    return total;
 }
 
 /* CSS `normal` is font-metric dependent.  1.2 closely matches the browser
@@ -12934,7 +13913,7 @@ static float collapse_vertical_margins(float a, float b) {
 
 static int count_text_lines(FontAtlas* atlas, const char* text, float box_w,
                             float first_indent, float line_h, int max_lines,
-                            int white_space, int text_overflow, int overflow_wrap);
+                            int white_space, int text_overflow, int overflow_wrap, float* end_x);
 
 static float flow_text_available_width(const LunaElement* e) {
     float outer = 0.0f;
@@ -12982,15 +13961,22 @@ static int flow_approx_text_lines(const LunaElement* e, float box_w, int max_lin
     return lines > max_lines ? max_lines : lines;
 }
 
+/* The baseline the painter gives a line of this element's text. */
+static float text_line_ascent(const LunaElement* e) {
+    float cap = e->font_size * 0.72f;
+    return (css_used_line_height(e) - cap) * 0.5f + cap;
+}
+
 static float flow_leaf_text_height(LunaElement* e) {
-    float lh, box_w;
+    float lh, box_w, end = 0.0f;
     int max_lines, lines;
+    if (e) { e->flow_end_x = e->flow_last_h = 0.0f; e->flow_ascent = 0.0f; }
     if (!e || !e->text[0])
         return e ? e->pad_t + e->pad_b + e->border_width * 2.0f : 0.0f;
     lh = css_used_line_height(e);
     if (lh <= 0.0f || e->font_size <= 0.0f)
         return lh + e->pad_t + e->pad_b + e->border_width * 2.0f;
-    box_w = flow_text_available_width(e);
+    box_w = e->flow_wrapped ? e->w : flow_text_available_width(e);
     max_lines = e->line_clamp > 0 ? e->line_clamp : 4096;
     if (e->white_space == 1) max_lines = 1;
     if (font_loaded && box_w > 0.0f) {
@@ -13000,13 +13986,17 @@ static float flow_leaf_text_height(LunaElement* e) {
         lines = count_text_lines(atlas, e->text, box_w, e->flow_first_indent, lh, max_lines,
                                  e->white_space,
                                  (e->text_overflow || e->line_clamp > 0),
-                                 e->overflow_wrap);
+                                 e->overflow_wrap, &end);
         g_text_letter_spacing = 0.0f;
         text_metrics_end();
     } else {
         lines = flow_approx_text_lines(e, box_w, max_lines);
+        end = box_w;
     }
     if (lines < 1) lines = 1;
+    e->flow_end_x = end;
+    e->flow_last_h = lh;
+    e->flow_ascent = text_line_ascent(e);
     return (float)lines * lh + e->pad_t + e->pad_b + e->border_width * 2.0f;
 }
 
@@ -13024,36 +14014,26 @@ static float intrinsic_content_width(LunaElement* e);
 static float intrinsic_content_width_at(LunaElement* e, float percent_basis);
 static float flow_content_height(LunaElement* e);
 
-/* Does the box containing `idx`'s children have a definite height, so that
- * `height: 100%` on a child means something?  CSS computes a percentage height
- * to auto when it does not.  Inline parents are skipped (they are not
- * containing blocks); the root and positioned/flex/grid/table boxes are
- * trusted as the engine sized them. */
-static int containing_height_definite(int idx) {
-    for (int guard = 0; guard < 64 && idx >= 0 && idx < elem_count; guard++) {
-        const LunaElement* p = &elements[idx];
-        if (p->inline_level == 1) { idx = p->parent_idx; continue; }
-        if (p->has_css_height && !p->pct_h) return 1;
-        if (p->pct_h) { idx = p->parent_idx; continue; }
-        if (p->parent_idx < 0) return 1;
-        if (!strcmp(p->type, "body") || !strcmp(p->type, "html")) return 1;
-        if (p->position_mode == POS_ABSOLUTE || p->position_fixed) return 1;
-        if (p->flex_child || p->display_mode == DISPLAY_FLEX || p->display_mode == DISPLAY_GRID ||
-            p->display_mode >= DISPLAY_TABLE) return 1;
-        return 0;
-    }
-    return 1;
-}
+static float box_width(LunaElement* e, float basis, int fill);
+static float box_height(LunaElement* e, float basis);
+static float layout_flex(int container_idx, int measure);
+static float layout_grid(int container_idx, int measure);
+static int child_cross_align(const LunaElement* ch, const LunaElement* cont);
 static float min_content_width(LunaElement* e);
 static float table_run(int tidx, int mode, float W, float* out_h);
+static int table_is_plain(int idx);
 
 typedef struct {
     float x, y, w, bottom;
     int side;
 } FlowFloat;
 
+static float box_clamp_width(const LunaElement* e, float w, float basis);
+static int box_is_control(const LunaElement* e);
+static void box_edges(LunaElement* e, float basis);
 static float flow_float_width(LunaElement* e, float available) {
     float w;
+    box_edges(e, available);
     if (e->pct_w) w = css_outer_width(e, css_percentage_width(e, available));
     else if (e->has_css_width) w = css_outer_width(e, e->css_width);
     else {
@@ -13062,7 +14042,7 @@ static float flow_float_width(LunaElement* e, float available) {
         if (fit < 0.0f) fit = 0.0f;
         if (w > fit) w = fit;
     }
-    return w;
+    return box_clamp_width(e, w, available);
 }
 
 static float flow_clearance(const FlowFloat* floats, int n, int sides) {
@@ -13113,7 +14093,7 @@ static float flow_block_band(const FlowFloat* floats, int n, float available,
 static int has_inline_children(int idx) {
     const LunaElement* cont = &elements[idx];
     if (cont->display_mode == DISPLAY_FLEX || cont->display_mode == DISPLAY_GRID) return 0;
-    LUNA_FOR_KIDS(c, idx) {
+    LUNA_FOR_BOXES(c, idx) {
         const LunaElement* ch = &elements[c];
         if (!ch->inline_level || ch->display_none) continue;
         if (ch->position_mode == POS_ABSOLUTE || ch->position_fixed) continue;
@@ -13132,11 +14112,12 @@ static int inline_leading_ws(int idx) {
             const LunaElement* c = &elements[j];
             if (c->parent_idx != idx || c->display_none || !c->inline_level) continue;
             if (c->anon_text && !c->text[0]) continue;     /* empty script anchors */
+            if (c->ws_before && e->inline_level == 1) return 1;
             next = j;
             break;
         }
         if (e->text[0] && (next < 0 || e->direct_text_before_children))
-            return e->text[0] == ' ' || e->text[0] == '\t';
+            return (e->ws_lead && e->inline_level == 1) || e->text[0] == ' ' || e->text[0] == '\t';
         if (next < 0) return 0;
         idx = next;
     }
@@ -13186,6 +14167,47 @@ static void inline_float_bounds(LunaElement* child, const FlowFloat* floats,
     }
 }
 
+/* Whether a block's first (last) child's margin is its own too: nothing but
+ * the margins lies between their edges. */
+static int margin_open(int idx, int last) {
+    const LunaElement* e = &elements[idx];
+    if (!g_luna_web_compat || e->display_mode != DISPLAY_BLOCK || e->inline_level || e->css_float || e->is_input ||
+        e->position_mode == POS_ABSOLUTE || e->position_fixed || e->border_width > 0.0f || e->text[0] || box_is_control(e) ||
+        e->overflow_x != OVERFLOW_VISIBLE || e->overflow_y != OVERFLOW_VISIBLE) return 0;
+    if (e->display_kw && !strcmp(g_display_names[e->display_kw], "flow-root")) return 0;
+    if (last ? e->pad_b != 0.0f || e->has_css_height || e->pct_h || e->has_min_height : e->pad_t != 0.0f) return 0;
+    int p = e->parent_idx;
+    if (p < 0) return 0;                       /* the root: see margin_first */
+    while (p >= 0 && elements[p].display_contents) p = elements[p].parent_idx;
+    if (p >= 0 && elements[p].display_mode != DISPLAY_BLOCK && elements[p].display_mode != DISPLAY_TABLE_CELL) return 0;
+    return !has_inline_children(idx);
+}
+
+/* The margin above (below) a block with those of its children that join it. */
+static float margin_used(int idx, int last) {
+    const LunaElement* e = &elements[idx];
+    float m = last ? e->margin_bottom : e->margin_top;
+    if (!margin_open(idx, last)) return m;
+    int kid = -1;
+    LUNA_FOR_BOXES(c, idx) {
+        const LunaElement* ch = &elements[c];
+        if (!box_shown(ch) || ch->position_fixed || ch->position_mode == POS_ABSOLUTE || (ch->css_positioned & 3)) continue;
+        if (ch->css_float) { if (last) continue; break; }
+        kid = c;
+        if (!last) break;
+    }
+    return kid < 0 ? m : collapse_vertical_margins(m, margin_used(kid, last));
+}
+
+/* The room above a container's first block. */
+static float margin_first(int cont, float above) {
+    const LunaElement* e = &elements[cont];
+    if (margin_open(cont, 0)) return 0.0f;
+    if (g_luna_web_compat && e->parent_idx < 0 && e->pad_t == 0.0f && e->border_width <= 0.0f && above > 0.0f)
+        return fmaxf(0.0f, above - e->margin_top);         /* the body's own margin is part of it */
+    return above;
+}
+
 static int block_wraps_floats(int idx) {
     const LunaElement* child = &elements[idx];
     return child->display_mode == DISPLAY_BLOCK &&
@@ -13193,42 +14215,133 @@ static int block_wraps_floats(int idx) {
         has_inline_children(idx);
 }
 
-/* A chain such as <b><a>words</a></b> can use the same line widths as
- * a text run. Keep more complex inline content in its existing box. */
-static int inline_indent_child(int idx) {
-    int child = -1;
-    LUNA_FOR_KIDS(c, idx) {
-        const LunaElement* candidate = &elements[c];
-        if (!is_visible(c) || candidate->position_fixed ||
-            candidate->position_mode == POS_ABSOLUTE) continue;
-        if (candidate->anon_text && !candidate->text[0]) continue;
-        if (child >= 0) return -2;
-        child = c;
-    }
-    return child;
+static int cjk_wrappable_cp(int cp);
+static float measure_text_range(FontAtlas* atlas, const char* start, int len);
+/* The advance of the space between two inline boxes. */
+static float inline_space_width(const LunaElement* e) {
+    static float last_fs = -1.0f, last_w;
+    static int last_style = -1, last_loaded = -1;
+    float fs = e->font_size > 0 ? e->font_size : 16.0f;
+    if (!g_luna_web_compat || !font_loaded) return fs * 0.28f;
+    int style = e->font_bold | e->font_face << 1, loaded = (int)g_line_memo_epoch;
+    if (fs == last_fs && style == last_style && loaded == last_loaded) return last_w + e->letter_spacing;
+    FontAtlas* atlas = get_atlas(e->font_size, e->font_bold, NULL);
+    text_metrics_begin(e->font_size, e->font_bold, e->font_face, atlas);
+    g_text_letter_spacing = 0.0f;
+    last_w = measure_text_width(atlas, " ");
+    text_metrics_end();
+    last_fs = fs; last_style = style; last_loaded = loaded;
+    return last_w + e->letter_spacing;
 }
 
-static int inline_accepts_first_indent(int idx) {
-    while (idx >= 0) {
-        const LunaElement* e = &elements[idx];
-        if (e->inline_level != 1 || e->is_input || e->css_float || e->white_space ||
-            e->pct_w || e->has_css_width || e->border_width ||
-            e->a > 0.0f || e->has_bg_image || e->has_gradient || e->has_shadow ||
-            e->pad_l || e->pad_r || e->margin_left || e->margin_right ||
-            e->overflow_x != OVERFLOW_VISIBLE || e->overflow_y != OVERFLOW_VISIBLE)
-            return 0;
-        int child = inline_indent_child(idx);
-        if (child == -1) return e->text[0] != '\0';
-        if (child < 0 || e->text[0]) return 0;
-        idx = child;
+static int inline_in_flow(const LunaElement* e) {
+    return box_shown(e) && !e->position_fixed && e->position_mode != POS_ABSOLUTE && !(e->css_positioned & 3) &&
+           !(e->anon_text && !e->text[0]);
+}
+
+/* A box that starts in the middle of a line and wraps with it: plain inline
+ * text, or inline elements around it with nothing of their own to paint. */
+static int inline_wraps(int idx) {
+    const LunaElement* e = &elements[idx];
+    if (e->inline_level != 1 || e->is_input || e->css_float || e->white_space == 1 || e->pct_w || e->has_css_width ||
+        e->border_width || e->a > 0.0f || e->has_bg_image || e->has_gradient || e->has_shadow ||
+        e->pad_l || e->pad_r || e->margin_left || e->margin_right || e->display_mode == DISPLAY_FLEX || e->display_mode == DISPLAY_GRID ||
+        e->overflow_x != OVERFLOW_VISIBLE || e->overflow_y != OVERFLOW_VISIBLE) return 0;
+    int kids = 0;
+    LUNA_FOR_BOXES(c, idx) {
+        const LunaElement* ch = &elements[c];
+        if (!inline_in_flow(ch)) continue;
+        kids++;
+        if (!ch->inline_level || ch->css_float) return 0;
+        if (ch->inline_level == 1 && !ch->anon_text && luna_first_kid(c) >= 0 && !inline_wraps(c)) {
+            LUNA_FOR_BOXES(k, c) if (inline_in_flow(&elements[k]) && !elements[k].inline_level) return 0;
+        }
     }
+    return kids ? !e->text[0] : e->text[0] != '\0';
+}
+
+/* A line break inside: <br>, or a line feed in preformatted text. */
+static int inline_has_break(int idx) {
+    const LunaElement* e = &elements[idx];
+    if (e->inline_level != 1) return 0;
+    if (!strcmp(e->type, "br")) return 1;
+    if (e->white_space >= 2 && strchr(e->text, '\n')) return 1;
+    if (!e->anon_text) LUNA_FOR_BOXES(c, idx) if (inline_in_flow(&elements[c]) && inline_has_break(c)) return 1;
     return 0;
+}
+
+static const LunaElement* inline_first_leaf(int idx) {
+    for (;;) {
+        int next = -1;
+        if (elements[idx].inline_level == 1 && !elements[idx].anon_text)
+            LUNA_FOR_BOXES(c, idx) if (inline_in_flow(&elements[c])) { next = c; break; }
+        if (next < 0) return &elements[idx];
+        idx = next;
+    }
+}
+
+/* The width of what cannot be broken at the start of an inline box. */
+static float inline_first_word(int idx) {
+    LunaElement* e = (LunaElement*)inline_first_leaf(idx);
+    if (e->inline_level != 1 || !e->text[0] || !font_loaded) return intrinsic_content_width(e);
+    const char* b = e->text;
+    while (*b == ' ' || *b == '\t' || *b == '\n' || *b == '\r') b++;
+    const char* s = b;
+    while (*s && !isspace((unsigned char)*s)) {
+        const char* at = s;
+        int cp = utf8_decode(&s);
+        if (cjk_wrappable_cp(cp)) { if (at != b) s = at; break; }
+    }
+    FontAtlas* atlas = get_atlas(e->font_size, e->font_bold, NULL);
+    text_metrics_begin(e->font_size, e->font_bold, e->font_face, atlas);
+    g_text_letter_spacing = e->letter_spacing;
+    float w = measure_text_range(atlas, b, (int)(s - b));
+    g_text_letter_spacing = 0.0f;
+    text_metrics_end();
+    return w;
+}
+
+/* Whether any text shows inside an atomic inline box (its baseline is the
+ * text's), as opposed to a picture (its bottom edge). */
+static int inline_shows_text(int idx, int depth) {
+    const LunaElement* e = &elements[idx];
+    if (e->text[0] || e->is_input) return 1;
+    if (depth < 12) LUNA_FOR_BOXES(c, idx) if (inline_in_flow(&elements[c]) && inline_shows_text(c, depth + 1)) return 1;
+    return 0;
+}
+
+/* Above and below the baseline: what an item asks of its line. */
+static void inline_extent(const LunaElement* cont, int idx, float h, float* up, float* down) {
+    const LunaElement* e = &elements[idx];
+    const float oh = e->margin_top + h + e->margin_bottom;
+    if (!g_luna_web_compat) { *up = oh; *down = 0.0f; return; }
+    if (e->inline_level == 1 && !e->is_input) {
+        /* padding, border and vertical margins of an inline box take no room */
+        float content = h - e->pad_t - e->pad_b - e->border_width * 2.0f;
+        *up = e->flow_ascent > 0.0f ? e->flow_ascent : content;
+        *down = content - *up;
+        const float raise = !strcmp(e->type, "sup") ? cont->font_size * 0.33f : !strcmp(e->type, "sub") ? -cont->font_size * 0.2f : 0.0f;
+        *up += raise; *down -= raise;
+        return;
+    }
+    const float base = text_line_ascent(cont), below = css_used_line_height(cont) - base;
+    if (e->tbl_valign == TBL_VALIGN_MIDDLE) *up = oh * 0.5f + cont->font_size * 0.26f;
+    else if (e->tbl_valign == TBL_VALIGN_TOP && !e->valign_base) *up = base;
+    else if (e->tbl_valign == TBL_VALIGN_BOTTOM) *up = oh - below;
+    else if (!inline_shows_text(idx, 0)) *up = oh;
+    else {
+        const float lh = css_used_line_height(e), inner = h - e->pad_t - e->pad_b - e->border_width * 2.0f;
+        if (inner < lh * 1.9f || e->display_mode == DISPLAY_FLEX) *up = e->margin_top + e->border_width + e->pad_t + fminf(inner, lh * 1.9f) * 0.5f + e->font_size * 0.36f;
+        else *up = oh - e->margin_bottom - e->border_width - e->pad_b - (lh - text_line_ascent(e));
+    }
+    *down = oh - *up;
 }
 
 static float inline_flow(int idx, float inner_w, int place) {
     LunaElement* cont = &elements[idx];
+    const int web = g_luna_web_compat;
     float percent_basis = inner_w;
-    if (g_luna_web_compat && cont->inline_level == 1) {
+    if (web && cont->inline_level == 1) {
         int p = cont->parent_idx;
         while (p >= 0 && elements[p].inline_level == 1) p = elements[p].parent_idx;
         if (p >= 0) {
@@ -13238,171 +14351,283 @@ static float inline_flow(int idx, float inner_w, int place) {
     }
     const float x0 = cont->border_width + cont->pad_l;
     const float y0 = cont->border_width + cont->pad_t;
-    const float space_w = (cont->font_size > 0 ? cont->font_size : 16.0f) * 0.28f;
+    const float space_w = inline_space_width(cont);
+    const float strut_up = web ? text_line_ascent(cont) : 0.0f, strut_down = web ? css_used_line_height(cont) - strut_up : 0.0f;
+    const int nobreak = web && (cont->white_space == 1 || cont->white_space == 2);
+    float inset[2] = { cont->flow_float_inset[0], cont->flow_float_inset[1] };
+    float inset_end[2] = { cont->flow_float_bottom[0], cont->flow_float_bottom[1] };
     LUNA_SCRATCH(int, line, elem_count + 1);
-    int n = 0, align_line_top = 0;
-    float line_x = 0.0f, line_h = 0.0f, y = 0.0f;
-    float line_left = 0.0f, line_width = inner_w;
     LUNA_SCRATCH(FlowFloat, floats, elem_count + 1);
     int float_count = 0;
-    int indent_child = cont->flow_first_indent > 0.0f ? inline_indent_child(idx) : -1;
+    int n = 0;                                   /* boxes on this line */
+    int open = 0;                                /* something is on it (or a wrapped box ended there) */
+    int blank = 0;                               /* only a line feed led here */
+    int lines = 0, space_due = 0;
+    float line_x = 0.0f, up = 0.0f, down = 0.0f, y = 0.0f;
+    float line_left = 0.0f, line_width = inner_w, first_up = 0.0f;
+    float block_end = -1.0f, block_mb = 0.0f;    /* where the last block ended, and its margin */
+    if (web && cont->flow_wrapped && cont->flow_first_indent > 0.0f) {
+        open = 1;
+        line_x = cont->flow_first_indent;
+    }
+#define LUNA_LINE_STRUT() (up = fmaxf(up, strut_up), down = fmaxf(down, strut_down))
+#define LUNA_LINE_PLACE() do { \
+        if (!lines++) first_up = up; \
+        if (place) { \
+            float shift = cont->text_align == 1 ? (line_width - line_x) * 0.5f : cont->text_align == 2 ? line_width - line_x : 0.0f; \
+            if (shift < 0.0f) shift = 0.0f; \
+            for (int k = 0; k < n; k++) { \
+                LunaElement* it = &elements[line[k]]; \
+                it->rel_x += shift; \
+                it->rel_y = y0 + y + up - it->rel_y; \
+            } \
+        } } while (0)
+#define LUNA_LINE_END() do { LUNA_LINE_PLACE(); y += up + down; n = open = blank = 0; line_x = up = down = 0.0f; } while (0)
     int flow_last = 0;
-    for (int c = luna_first_kid(idx); !flow_last; c = c >= 0 ? g_kid_next[c] : -1) {
+    for (int c = luna_box_first(idx); !flow_last; c = c >= 0 ? luna_box_next(c, idx) : -1) {
         LunaElement* ch = c >= 0 ? &elements[c] : NULL;
-        int end = !ch;
-        if (end) flow_last = 1;
         int is_block = 0, is_br = 0;
-        if (ch) {
-            if (ch->parent_idx != idx || !is_visible(c) || ch->position_fixed) continue;
+        if (!ch) flow_last = 1;
+        else {
+            if (web && ch->ws_before && !inline_in_flow(ch)) space_due = 1;
+            if (!box_shown(ch) || ch->position_fixed) continue;
             if (ch->position_mode == POS_ABSOLUTE || (ch->css_positioned & 3)) continue;
+            if (web && ch->anon_text && !ch->text[0]) { ch->w = ch->h = 0.0f; continue; }
             ch->flow_child = 1;
             is_br = strcmp(ch->type, "br") == 0;
             is_block = !ch->inline_level || ch->css_float;
         }
-    next_line:
-        if (!n) {
-            line_left = y < cont->flow_float_bottom[0] ? cont->flow_float_inset[0] : 0.0f;
-            float right = y < cont->flow_float_bottom[1] ? cont->flow_float_inset[1] : 0.0f;
-            line_width = fmaxf(0.0f, inner_w - line_left - right);
+        if (!ch) {
+            cont->flow_end_x = open ? line_x : 0.0f;
+            cont->flow_last_h = open ? up + down : 0.0f;
+            if (open && !(blank && cont->inline_level != 1)) LUNA_LINE_END();
+            cont->flow_ascent = first_up;
+            break;
         }
-        float w = 0.0f, h = 0.0f, sp = 0.0f;
-        int wrap_in_remaining = 0;
-        float shared_indent = 0.0f;
-        float first_indent = c >= 0 && c == indent_child ? cont->flow_first_indent : 0.0f;
-        if (ch && !is_block && !is_br) {
-            if (ch->pct_w) w = css_percentage_width(ch, percent_basis);
-            else if (ch->has_css_width && ch->inline_level == 2) w = css_outer_width(ch, ch->css_width);
-            else if (g_luna_web_compat && ch->inline_level == 1) w = intrinsic_content_width_at(ch, percent_basis);
-            else w = intrinsic_content_width(ch);
-            /* Text controls default to the UA's size="20" / cols="20" box,
-               whatever they contain. */
-            if (ch->is_input && !ch->has_css_width && !ch->pct_w) {
-                float fs = ch->font_size > 0 ? ch->font_size : 13.333f;
-                w = fs * 10.25f + ch->pad_l + ch->pad_r + ch->border_width * 2.0f;
+        if (ch->css_float) {
+            if (!web && open) LUNA_LINE_END();
+            ch->w = flow_float_width(ch, inner_w);
+            ch->h = box_height(ch, -1.0f);
+            float start_y = y;
+            float clear = flow_clearance(floats, float_count, ch->css_clear);
+            if (start_y < clear) start_y = clear;
+            FlowFloat placed = flow_place_float(floats, float_count, inner_w, start_y,
+                ch->w + ch->margin_left + ch->margin_right,
+                ch->h + ch->margin_top + ch->margin_bottom, ch->css_float);
+            floats[float_count++] = placed;
+            if (place) { ch->rel_x = x0 + placed.x; ch->rel_y = y0 + placed.y; }
+            if (web) {
+                const int side = ch->css_float == 2;
+                const float in = side ? inner_w - placed.x : placed.x + placed.w;
+                inset[side] = inset_end[side] > y ? fmaxf(inset[side], in) : in;
+                inset_end[side] = fmaxf(inset_end[side], placed.bottom);
             }
-            float avail = line_width - ch->margin_left - ch->margin_right;
-            if (!n && line_width < inner_w && w > avail && min_content_width(ch) > avail) {
-                float next = INFINITY;
-                for (int side = 0; side < 2; ++side)
-                    if (cont->flow_float_bottom[side] > y)
-                        next = fminf(next, cont->flow_float_bottom[side]);
-                if (isfinite(next)) { y = next; goto next_line; }
-            }
-            if (n > 0 && (ch->ws_before || inline_leading_ws(c))) sp = space_w;
-            /* The run can wrap inside its own box. Use the rest of this
-             * line when it can fit the longest word and at least half the
-             * line remains, so a very narrow strip cannot squeeze a long run. */
-            float remaining = avail - line_x - sp;
-            if (g_luna_web_compat && n && ch->inline_level == 1 && !ch->is_input &&
-                !ch->pct_w && ch->white_space == 0 && remaining >= avail * 0.5f &&
-                remaining > 0.0f && w > remaining && min_content_width(ch) <= remaining) {
-                if (inline_accepts_first_indent(c)) first_indent = shared_indent = line_x + sp;
-                else avail = remaining;
-                wrap_in_remaining = 1;
-            }
-            if (w > avail || first_indent > 0.0f) w = fmaxf(0.0f, avail);
-            ch->w = w;
-            ch->flow_first_indent = first_indent;
-            h = inline_item_height(ch);
-        }
-        float outer_w = ch ? ch->margin_left + w + ch->margin_right - shared_indent : 0.0f;
-        /* Close the current line: at the end, before a block, at <br>, or
-           when the next box does not fit. */
-        if (n > 0 && (end || is_block || (line_x + sp + outer_w > line_width + 0.5f && !is_br))) {
-            if (place) {
-                float shift = 0.0f;
-                if (cont->text_align == 1) shift = (line_width - line_x) * 0.5f;
-                else if (cont->text_align == 2) shift = line_width - line_x;
-                if (shift < 0.0f) shift = 0.0f;
-                for (int k = 0; k < n; k++) {
-                    LunaElement* it = &elements[line[k]];
-                    float oh = it->margin_top + it->h + it->margin_bottom;
-                    it->rel_x += shift;
-                    it->rel_y = y0 + y + (align_line_top ? 0.0f : line_h - oh);
-                }
-            }
-            y += line_h;
-            n = 0; line_x = 0.0f; line_h = 0.0f; align_line_top = 0;
-            if (!end && !is_block) goto next_line;
-        }
-        if (end) break;
-        if (is_br) {
-            float lh = css_used_line_height(cont);
-            if (n == 0) y += lh;           /* an empty line still has height */
-            else { if (line_h < lh) line_h = lh; }
-            if (n > 0) {
-                /* finish this line now */
-                if (place) for (int k = 0; k < n; k++) {
-                    LunaElement* it = &elements[line[k]];
-                    float oh = it->margin_top + it->h + it->margin_bottom;
-                    float shift = cont->text_align == 1 ? (line_width - line_x) * 0.5f
-                                : cont->text_align == 2 ? line_width - line_x : 0.0f;
-                    if (shift < 0.0f) shift = 0.0f;
-                    it->rel_x += shift;
-                    it->rel_y = y0 + y + (align_line_top ? 0.0f : line_h - oh);
-                }
-                y += line_h;
-                n = 0; line_x = 0.0f; line_h = 0.0f; align_line_top = 0;
-            }
-            if (place) { ch->rel_x = x0; ch->rel_y = y0 + y; ch->w = 0.0f; ch->h = 0.0f; }
             continue;
         }
+    next_line:
+        if (!open) {
+            line_left = y < inset_end[0] ? inset[0] : 0.0f;
+            float right = y < inset_end[1] ? inset[1] : 0.0f;
+            line_width = fmaxf(0.0f, inner_w - line_left - right);
+        }
         if (is_block) {
-            if (ch->css_float) {
-                ch->w = flow_float_width(ch, inner_w);
-                if (!ch->has_css_height && !ch->pct_h) ch->h = flow_content_height(ch);
-                float start_y = y;
-                float clear = flow_clearance(floats, float_count, ch->css_clear);
-                if (start_y < clear) start_y = clear;
-                FlowFloat placed = flow_place_float(floats, float_count, inner_w, start_y,
-                    ch->w + ch->margin_left + ch->margin_right,
-                    ch->h + ch->margin_top + ch->margin_bottom, ch->css_float);
-                floats[float_count++] = placed;
-                if (place) { ch->rel_x = x0 + placed.x; ch->rel_y = y0 + placed.y; }
-                continue;
-            }
+            if (open) LUNA_LINE_END();
             float clear = flow_clearance(floats, float_count, ch->css_clear);
             if (y < clear) y = clear;
+            const float mt = margin_used(c, 0);
+            float above = mt;
+            if (web && block_end == y) { y -= block_mb; above = collapse_vertical_margins(block_mb, mt); }
             /* A paragraph beside a float can share a parent with inline
              * placeholders. That parent takes the inline layout path even
              * though the paragraph itself has a block box. */
             float left = 0.0f, band = inner_w;
             float margins = ch->margin_left + ch->margin_right;
             int auto_width = !ch->has_css_width && !ch->pct_w;
-            if (ch->pct_w) ch->w = css_percentage_width(ch, inner_w);
-            if (g_luna_web_compat && auto_width && block_wraps_floats(c)) {
-                inline_float_bounds(ch, floats, float_count, inner_w, y + ch->margin_top);
-            } else if (g_luna_web_compat && float_count) {
+            if (!auto_width) ch->w = box_width(ch, inner_w, 1);
+            if (web && auto_width && block_wraps_floats(c)) {
+                inline_float_bounds(ch, floats, float_count, inner_w, y + above);
+            } else if (web && float_count) {
                 float minimum = auto_width ? min_content_width(ch) : ch->w;
-                float border_y = y + ch->margin_top;
+                float border_y = y + above;
                 band = flow_block_band(floats, float_count, inner_w,
                                        minimum + margins, &border_y, &left);
-                y = border_y - ch->margin_top;
+                y = border_y - above;
             }
-            if (auto_width) ch->w = fmaxf(0.0f, band - margins);
-            if (ch->w < 0.0f) ch->w = 0.0f;
-            if (!ch->has_css_height && !ch->pct_h)
-                ch->h = aspect_height(ch) >= 0.0f ? aspect_height(ch) : flow_content_height(ch);
+            if (auto_width) ch->w = box_width(ch, band, !box_is_control(ch));
+            ch->h = box_height(ch, -1.0f);
             float free_w = fmaxf(0.0f, band - ch->w - margins);
             float auto_left = ch->margin_left_auto ? (ch->margin_right_auto ? free_w * 0.5f : free_w) : 0.0f;
-            if (place) { ch->rel_x = x0 + left + auto_left; ch->rel_y = y0 + y; }
-            y += ch->margin_top + ch->h + ch->margin_bottom;
+            if (place) { ch->rel_x = x0 + left + auto_left; ch->rel_y = y0 + y + above - ch->margin_top; }
+            block_mb = margin_used(c, 1);
+            y += above + ch->h + block_mb;
+            block_end = y;
             continue;
         }
+        if (is_br) {
+            float lh = css_used_line_height(cont);
+            if (web) LUNA_LINE_STRUT();
+            else if (up < lh) up = lh;
+            LUNA_LINE_END();                      /* an empty line still has height */
+            float clear = flow_clearance(floats, float_count, ch->css_clear);
+            if (y < clear) y = clear;
+            if (place) { ch->rel_x = x0; ch->rel_y = y0 + y; ch->w = 0.0f; ch->h = 0.0f; }
+            continue;
+        }
+
+        /* An inline box: its width on one line. */
+        box_edges(ch, percent_basis);
+        ch->flow_wrapped = 0;
+        ch->flow_first_indent = 0.0f;
+        float w, h, sp = 0.0f;
+        if (ch->pct_w) w = css_percentage_width(ch, percent_basis);
+        else if (ch->has_css_width && ch->inline_level == 2) w = css_outer_width(ch, ch->css_width);
+        else if (web && ch->inline_level == 1) w = intrinsic_content_width_at(ch, percent_basis);
+        else w = intrinsic_content_width(ch);
+        /* Text controls default to the UA's size="20" / cols="20" box,
+           whatever they contain. */
+        if (ch->is_input && !ch->has_css_width && !ch->pct_w) {
+            float fs = ch->font_size > 0 ? ch->font_size : 13.333f;
+            w = fs * 10.25f + ch->pad_l + ch->pad_r + ch->border_width * 2.0f;
+        }
+        if (web && ch->inline_level == 2) {
+            if (ch->has_max_width) w = fminf(w, ch->max_width_pct ? ch->css_max_width * percent_basis : css_outer_width(ch, ch->css_max_width));
+            if (ch->has_min_width) w = fmaxf(w, ch->min_width_pct ? ch->css_min_width * percent_basis : css_outer_width(ch, ch->css_min_width));
+        }
+        float avail = line_width - ch->margin_left - ch->margin_right;
+        if (!open && line_width < inner_w && w > avail && min_content_width(ch) > avail) {
+            float next = INFINITY;
+            for (int side = 0; side < 2; ++side)
+                if (inset_end[side] > y) next = fminf(next, inset_end[side]);
+            if (isfinite(next)) { y = next; goto next_line; }
+        }
+        const int kept_space = ch->white_space == 2 || ch->white_space == 3;
+        if (open && !kept_space && !(web && line_x <= 0.0f) && (space_due || ch->ws_before || inline_leading_ws(c))) sp = space_w;
+        if (web && w <= 0.0f && sp > 0.0f) { space_due = 1; sp = 0.0f; }     /* white space on both sides of an empty box is one space */
+        else space_due = 0;
+        const float remaining = avail - line_x - sp;
+        const int has_break = web && inline_has_break(c);
+        if (web && (has_break || (w > remaining + 0.5f && !nobreak)) && (has_break || !cont->text_align) && inline_wraps(c)) {
+            if (open && line_x > 0.0f && !nobreak) {
+                /* closing punctuation stays with the word before it */
+                const char* t = inline_first_leaf(c)->text;
+                int glued = !sp && *t && strchr(".,;:!?)]}'\"%", *t);
+                if (!glued && inline_first_word(c) > remaining) { LUNA_LINE_STRUT(); LUNA_LINE_END(); goto next_line; }
+            }
+            ch->flow_wrapped = 1;
+            ch->flow_first_indent = open ? line_x + sp : 0.0f;
+            ch->w = nobreak ? fmaxf(line_width, w + ch->flow_first_indent) : line_width;
+            h = inline_item_height(ch);
+            float item_up = ch->flow_ascent;
+            const float last_h = ch->flow_last_h;
+            LUNA_LINE_STRUT();
+            up = fmaxf(up, item_up);
+            if (h > last_h + 0.5f) {              /* it went on to further lines */
+                LUNA_LINE_PLACE();
+                if (place) { ch->rel_x = x0 + line_left; ch->rel_y = y0 + y + up - item_up; }
+                ch->h = h;
+                y += up - item_up + h - last_h;
+                n = 0;
+                up = down = 0.0f;
+                open = last_h > 0.0f;
+                if (open) LUNA_LINE_STRUT();
+            } else {
+                if (place) { ch->rel_x = x0 + line_left; ch->rel_y = item_up; }
+                ch->h = h;
+                line[n++] = c;
+                open = 1;
+                down = fmaxf(down, h - item_up);
+            }
+            line_x = open ? ch->flow_end_x : 0.0f;
+            blank = open && line_x <= 0.0f;
+            continue;
+        }
+        float outer_w = ch->margin_left + w + ch->margin_right;
+        /* Close the current line when the next box does not fit. */
+        if (open && line_x + sp + outer_w > line_width + 0.5f && !nobreak && (line_x > 0.0f || !web) && !(web && w <= 0.0f)) {
+            LUNA_LINE_END();
+            goto next_line;
+        }
+        if (w > avail && !(web && (nobreak || (ch->inline_level == 2 && (ch->has_css_width || ch->pct_w))))) { w = fmaxf(0.0f, avail); outer_w = ch->margin_left + w + ch->margin_right; }
+        ch->w = w;
+        h = inline_item_height(ch);
         ch->h = h;
-        if (wrap_in_remaining && h > css_used_line_height(ch) + 0.5f) align_line_top = 1;
-        if (place) ch->rel_x = x0 + line_left + line_x + sp - shared_indent;
+        float item_up, item_down;
+        inline_extent(cont, c, h, &item_up, &item_down);
+        if (place) {
+            ch->rel_x = x0 + line_left + line_x + sp;
+            /* above its line's baseline; an inline box's margin and padding hang outside the line */
+            ch->rel_y = item_up + (web && ch->inline_level == 1 && !ch->is_input ? ch->pad_t + ch->border_width + ch->margin_top : 0.0f);
+        }
         line_x += sp + outer_w;
-        float oh = ch->margin_top + h + ch->margin_bottom;
-        if (oh > line_h) line_h = oh;
-        if (n < MAX_ELEMENTS) line[n++] = c;
+        if (!web || w > 0.0f || h > 0.0f) {
+            up = fmaxf(up, item_up);
+            down = fmaxf(down, item_down);
+            if (web && !(g_luna_quirks && ch->inline_level == 2 && !inline_shows_text(c, 0))) LUNA_LINE_STRUT();
+            blank = 0;
+        }
+        line[n++] = c;
+        open = 1;
     }
+#undef LUNA_LINE_STRUT
+#undef LUNA_LINE_PLACE
+#undef LUNA_LINE_END
     return y;
 }
 
+/* Heights already measured in this layout pass, by width: a box is measured by
+ * every ancestor whose height is auto and again when it is placed. */
+#define LUNA_HEIGHT_SLOTS 3
+typedef struct { unsigned gen; int next; float w[LUNA_HEIGHT_SLOTS], h[LUNA_HEIGHT_SLOTS], end[LUNA_HEIGHT_SLOTS][3]; } HeightMemo;
+static HeightMemo* g_height_memo;
+static int g_height_memo_cap;
+static unsigned g_height_gen;       /* 0: no layout pass is running */
+static unsigned g_height_gen_seq;
+static float flow_measure_height(LunaElement* e);
+
 static float flow_content_height(LunaElement* e) {
     int idx = (int)(e - elements);
-    if (e->display_mode == DISPLAY_TABLE && idx >= 0 && idx < elem_count) {
+    if (!g_height_gen || idx < 0 || idx >= elem_count || idx >= g_height_memo_cap ||
+        e->flow_first_indent > 0.0f || e->flow_float_bottom[0] > 0.0f || e->flow_float_bottom[1] > 0.0f)
+        return flow_measure_height(e);
+    HeightMemo* m = &g_height_memo[idx];
+    float w = e->w;
+    if (m->gen != g_height_gen) { m->gen = g_height_gen; m->next = 0; for (int i = 0; i < LUNA_HEIGHT_SLOTS; i++) m->w[i] = -1.0f; }
+    for (int i = 0; i < LUNA_HEIGHT_SLOTS; i++) if (m->w[i] == w) {
+        e->flow_end_x = m->end[i][0]; e->flow_last_h = m->end[i][1]; e->flow_ascent = m->end[i][2];
+        return m->h[i];
+    }
+    float h = flow_measure_height(e);
+    m->w[m->next] = w; m->h[m->next] = h;
+    m->end[m->next][0] = e->flow_end_x; m->end[m->next][1] = e->flow_last_h; m->end[m->next][2] = e->flow_ascent;
+    m->next = (m->next + 1) % LUNA_HEIGHT_SLOTS;
+    return h;
+}
+
+static void height_memo_begin(void) {
+    if (g_height_memo_cap < elem_count) {
+        int cap = elem_count + elem_count / 2 + 64;
+        HeightMemo* g = (HeightMemo*)realloc(g_height_memo, (size_t)cap * sizeof *g);
+        if (!g) { g_height_gen = 0; return; }
+        memset(g + g_height_memo_cap, 0, (size_t)(cap - g_height_memo_cap) * sizeof *g);
+        g_height_memo = g;
+        g_height_memo_cap = cap;
+    }
+    if (!++g_height_gen_seq) g_height_gen_seq = 1;
+    g_height_gen = g_height_gen_seq;
+}
+
+static float flow_measure_height(LunaElement* e) {
+    int idx = (int)(e - elements);
+    e->flow_end_x = e->flow_last_h = e->flow_ascent = 0.0f;
+    if ((e->display_mode == DISPLAY_FLEX || e->display_mode == DISPLAY_GRID) && idx >= 0 && idx < elem_count) {
+        float inner = e->display_mode == DISPLAY_FLEX ? layout_flex(idx, 1) : layout_grid(idx, 1);
+        if (inner >= 0.0f) {
+            float height = inner + e->pad_t + e->pad_b + e->border_width * 2.0f;
+            return e->text[0] ? fmaxf(height, flow_leaf_text_height(e)) : height;
+        }
+        return flow_leaf_text_height(e);
+    }
+    if (e->display_mode == DISPLAY_TABLE && idx >= 0 && idx < elem_count && !table_is_plain(idx)) {
         float th = 0.0f;
         table_run(idx, 2, e->w, &th);
         return th;
@@ -13414,147 +14639,23 @@ static float flow_content_height(LunaElement* e) {
         return e->text[0] ? fmaxf(height, flow_leaf_text_height(e)) : height;
     }
 
-    /* Does this element have in-flow children? If so its auto height is derived
-       from them (sum for column/block, max for nowrap row, packed lines for
-       wrap row); otherwise fall back to a single text line. Without this, an
-       auto-height container collapses to one line-height and then flex-shrink
-       crushes its children (e.g. #sidebar_nav squashing its 34px nav items). */
-    LUNA_SCRATCH(int, kids, elem_count + 1);
-    LUNA_SCRATCH(float, kid_h, elem_count + 1);
+    /* Block flow: the height the in-flow children stack up to. */
     int n = 0;
-    float total = 0.0f, maxh = 0.0f;
-    LUNA_FOR_KIDS(c, idx) {
-        LunaElement* ch = &elements[c];
-        if (!is_visible(c)) continue;
-        if (ch->position_mode == POS_ABSOLUTE || ch->position_fixed) continue;
-        float chh;
-        if (ch->has_css_height && !ch->pct_h) {
-            chh = (ch->box_sizing == BOX_CONTENT)
-                ? ch->css_height + ch->pad_t + ch->pad_b + ch->border_width * 2.0f
-                : ch->css_height;
-        } else if (ch->pct_h) {
-            /* This box is being measured because its own height is auto, so a
-             * child's `height: 100%` cannot refer to it: CSS computes it to auto. */
-            chh = flow_content_height(ch);
-        } else if (ch->has_aspect_ratio && ch->aspect_ratio > 0.0f && ch->pct_w) {
-            float iw = e->w - e->pad_l - e->pad_r - e->border_width * 2.0f;
-            chh = (iw > 0.0f ? css_percentage_width(ch, iw) : 0.0f) / ch->aspect_ratio;
-        } else {
-            chh = flow_content_height(ch);   /* recurse for auto-height children */
-        }
-        /* min/max constraints participate in intrinsic sizing.  In
-           particular, buttons commonly express their control height with
-           min-height; ignoring it collapses an auto-height flex row to its
-           text line and centers the controls outside the container. */
-        float min_h = css_outer_height(ch, ch->css_min_height);
-        float max_h = css_outer_height(ch, ch->css_max_height);
-        if (ch->has_min_height && chh < min_h) chh = min_h;
-        /* A percentage max-height is indefinite during intrinsic sizing.
-           It is resolved later once the containing block height is known. */
-        if (ch->has_max_height && !ch->max_height_pct && chh > max_h) chh = max_h;
-        chh += ch->margin_top + ch->margin_bottom;
-        if (chh > maxh) maxh = chh;
-        total += chh;
-        if (n < MAX_ELEMENTS) {
-            kids[n] = c;
-            kid_h[n] = chh;
-            n++;
-        }
-    }
-
+    LUNA_FOR_BOXES(c, idx) n++;
     if (n > 0) {
-        if (e->display_mode == DISPLAY_GRID) {
-            float inner = intrinsic_grid_content_height(e, kids, kid_h, n);
-            return inner + e->pad_t + e->pad_b + e->border_width * 2.0f;
+        LUNA_SCRATCH(int, kids, n);
+        LUNA_SCRATCH(float, kid_h, n);
+        float available = fmaxf(0.0f, e->w - e->pad_l - e->pad_r - e->border_width * 2.0f);
+        n = 0;
+        LUNA_FOR_BOXES(c, idx) {
+            LunaElement* ch = &elements[c];
+            if (!box_shown(ch) || ch->position_mode == POS_ABSOLUTE || ch->position_fixed) continue;
+            ch->w = ch->css_float ? flow_float_width(ch, available) : box_width(ch, available, !box_is_control(ch));
+            kids[n] = c;
+            kid_h[n++] = box_height(ch, -1.0f) + ch->margin_top + ch->margin_bottom;
         }
-        int row = (e->display_mode == DISPLAY_FLEX && e->flex_direction == FLEX_DIR_ROW);
-        int wrap = row && (e->flex_wrap == FLEX_WRAP_WRAP);
-        /* A flex container can have both element children and direct text.
-           The latter becomes an anonymous flex item in CSS, so it must
-           contribute its line box to the intrinsic cross size.  Omitting it
-           made compact rows such as the About version badge collapse to the
-           height of their tiny icon child. */
-        if (row && e->text[0]) {
-            float text_lh = css_used_line_height(e);
-            if (text_lh > maxh) maxh = text_lh;
-        }
-
-        float inner;
-        if (wrap) {
-            /* Pack items into lines the same way layout_flex_container does.
-             * Using only maxh (nowrap behaviour) made #skin_cards report a
-             * one-row height while wrapping painted additional rows over the
-             * wallpaper / cursor sections of the Appearance panel. */
-            float avail = 0.0f;
-            int fills_parent = 0;
-            if (!e->has_css_width && !e->pct_w && e->parent_idx >= 0 && e->parent_idx < elem_count) {
-                /* An auto-width box fills its parent's content box in block
-                 * flow and as a stretched item of a column flex.  e->w is
-                 * not settled yet while that parent measures it: packing
-                 * lines against it reported fewer rows than were painted,
-                 * and the next sibling was laid out over the extra rows. */
-                const LunaElement* par = &elements[e->parent_idx];
-                if (par->display_mode == DISPLAY_BLOCK) fills_parent = 1;
-                else if (par->display_mode == DISPLAY_FLEX && par->flex_direction == FLEX_DIR_COLUMN) {
-                    int al = e->align_self != ALIGN_SELF_AUTO ? e->align_self : par->align_items;
-                    fills_parent = al == FLEX_ALIGN_STRETCH;
-                }
-            }
-            if (fills_parent) {
-                const LunaElement* par = &elements[e->parent_idx];
-                avail = par->w - par->pad_l - par->pad_r - par->border_width * 2.0f
-                      - e->margin_left - e->margin_right
-                      - e->pad_l - e->pad_r - e->border_width * 2.0f;
-            } else if (e->pct_w && e->parent_idx >= 0 && e->parent_idx < elem_count) {
-                /* Percentage width must be resolved against the parent's
-                 * current width — e->w may still hold a pre-stretch stale
-                 * value when a column parent is measuring this child. */
-                LunaElement* par = &elements[e->parent_idx];
-                float pw = par->w - par->pad_l - par->pad_r - par->border_width * 2.0f
-                         - e->margin_left - e->margin_right;
-                if (pw < 0.0f) pw = 0.0f;
-                avail = css_percentage_width(e, pw)
-                      - e->pad_l - e->pad_r - e->border_width * 2.0f;
-            } else {
-                avail = e->w - e->pad_l - e->pad_r - e->border_width * 2.0f;
-            }
-            if (avail <= 0.5f && e->parent_idx >= 0 && e->parent_idx < elem_count) {
-                LunaElement* par = &elements[e->parent_idx];
-                float pw = par->w - par->pad_l - par->pad_r - par->border_width * 2.0f
-                         - e->margin_left - e->margin_right;
-                avail = pw - e->pad_l - e->pad_r - e->border_width * 2.0f;
-            }
-            if (avail > 0.5f) {
-                float gap = e->flex_gap;
-                float line_main = 0.0f, line_cross = 0.0f, total_cross = 0.0f;
-                int line_items = 0;
-                for (int i = 0; i < n; i++) {
-                    float item_main = flow_row_item_main(&elements[kids[i]]);
-                    float item_cross = kid_h[i];
-                    float need = item_main + (line_items > 0 ? gap : 0.0f);
-                    if (line_items > 0 && line_main + need > avail + 0.5f) {
-                        total_cross += line_cross + (total_cross > 0.0f ? gap : 0.0f);
-                        line_main = item_main;
-                        line_cross = item_cross;
-                        line_items = 1;
-                    } else {
-                        line_main += need;
-                        if (item_cross > line_cross) line_cross = item_cross;
-                        line_items++;
-                    }
-                }
-                if (line_items > 0)
-                    total_cross += line_cross + (total_cross > 0.0f ? gap : 0.0f);
-                inner = total_cross > 0.0f ? total_cross : maxh;
-            } else {
-                inner = maxh;
-            }
-        } else if (row) {
-            inner = maxh;
-        } else if (e->display_mode == DISPLAY_FLEX) {
-            /* Flex-item margins never collapse. */
-            inner = total + (n > 1 ? e->flex_gap * (float)(n - 1) : 0.0f);
-        } else {
+        if (n > 0) {
+            float inner;
             /* Adjoining block margins share one margin area.  kid_h contains
                both margins, so peel them off and rebuild the block-axis sum
                with CSS margin collapsing. */
@@ -13563,8 +14664,6 @@ static float flow_content_height(LunaElement* e) {
             int have_previous = 0, float_count = 0, has_floats = 0;
             for (int k = 0; k < n; ++k) if (elements[kids[k]].css_float) { has_floats = 1; break; }
             FlowFloat* floats = has_floats ? (FlowFloat*)malloc((size_t)n * sizeof(*floats)) : NULL;
-            float available = e->w - e->pad_l - e->pad_r - e->border_width * 2.0f;
-            if (available < 0.0f) available = 0.0f;
             for (int k = 0; k < n; k++) {
                 LunaElement* ch = &elements[kids[k]];
                 float border_h = kid_h[k] - ch->margin_top - ch->margin_bottom;
@@ -13579,16 +14678,18 @@ static float flow_content_height(LunaElement* e) {
                     float_count++;
                     continue;
                 }
-                inner += have_previous
-                    ? collapse_vertical_margins(previous_bottom, ch->margin_top) : ch->margin_top;
+                const float above = margin_used(kids[k], 0);
+                if (g_luna_web_compat && have_previous && border_h <= 0.0f) {      /* an empty box: its margins meet */
+                    previous_bottom = collapse_vertical_margins(collapse_vertical_margins(previous_bottom, above), ch->margin_bottom);
+                    continue;
+                }
+                inner += have_previous ? collapse_vertical_margins(previous_bottom, above) : margin_first(idx, above);
                 float clear = flow_clearance(floats, float_count, ch->css_clear);
-                if (inner < clear) inner = clear;
+                if (clear > 0.0f && inner < clear) inner = clear;
                 if (g_luna_web_compat && float_count) {
                     float left, margins = ch->margin_left + ch->margin_right;
                     int auto_width = !ch->has_css_width && !ch->pct_w;
-                    float minimum = auto_width ? min_content_width(ch) :
-                        ch->pct_w ? css_outer_width(ch, css_percentage_width(ch, available)) :
-                                    css_outer_width(ch, ch->css_width);
+                    float minimum = auto_width ? min_content_width(ch) : ch->w;
                     int wrap = auto_width && block_wraps_floats(kids[k]);
                     float band = available;
                     if (wrap) inline_float_bounds(ch, floats, float_count, available, inner);
@@ -13606,10 +14707,10 @@ static float flow_content_height(LunaElement* e) {
                     }
                 }
                 inner += border_h;
-                previous_bottom = ch->margin_bottom;
+                previous_bottom = margin_used(kids[k], 1);
                 have_previous = 1;
             }
-            inner += previous_bottom;
+            if (!margin_open(idx, 1)) inner += previous_bottom;
             /* Floats participate in the auto height of a formatting context,
                but not of an ordinary block without a clearing child. */
             if (e->css_float || e->parent_idx < 0 ||
@@ -13618,12 +14719,32 @@ static float flow_content_height(LunaElement* e) {
                 if (inner < bottom) inner = bottom;
             }
             free(floats);
+            float height = inner + e->pad_t + e->pad_b + e->border_width * 2.0f;
+            return e->text[0] ? fmaxf(height, flow_leaf_text_height(e)) : height;
         }
-        float height = inner + e->pad_t + e->pad_b + e->border_width * 2.0f;
-        return e->text[0] ? fmaxf(height, flow_leaf_text_height(e)) : height;
     }
 
     return flow_leaf_text_height(e);
+}
+
+/* The widths of a preformatted text's first line, last line and widest line. */
+static void text_lines_width(const LunaElement* e, float w[3]) {
+    FontAtlas* atlas = get_atlas(e->font_size, e->font_bold, NULL);
+    text_metrics_begin(e->font_size, e->font_bold, e->font_face, atlas);
+    g_text_letter_spacing = e->letter_spacing;
+    w[0] = w[1] = w[2] = 0.0f;
+    int line = 0;
+    for (const char* p = e->text;; line++) {
+        const char* nl = strchr(p, '\n');
+        float lw = measure_text_range(atlas, p, nl ? (int)(nl - p) : (int)strlen(p));
+        if (!line) w[0] = lw;
+        w[1] = lw;
+        w[2] = fmaxf(w[2], lw);
+        if (!nl) break;
+        p = nl + 1;
+    }
+    g_text_letter_spacing = 0.0f;
+    text_metrics_end();
 }
 
 static float intrinsic_content_width_at(LunaElement* e, float percent_basis) {
@@ -13635,31 +14756,40 @@ static float intrinsic_content_width_at(LunaElement* e, float percent_basis) {
         return g_intrinsic_width_cache[idx];
 
     float result;
-    int n = 0;
+    int n = 0, space_due = 0;
     float total = 0.0f, maxw = 0.0f, inline_run = 0.0f;
     float grid_widths[MAX_GRID_TRACKS] = {0};
     int grid_cols = e->display_mode == DISPLAY_GRID ? e->grid_col_count : 0;
     int intrinsic_grid = 0;
     for (int col = 0; col < grid_cols; col++)
-        if (e->grid_col_type[col] >= GRID_TRACK_MIN_CONTENT) { intrinsic_grid = 1; break; }
+        { intrinsic_grid = 1; break; }
     if (e->has_css_width && !e->pct_w) {
-        result = e->css_width;
+        result = g_luna_web_compat ? css_outer_width(e, e->css_width) : e->css_width;
+        goto done;
+    }
+    if (e->is_input && g_luna_web_compat) {              /* size="20" */
+        result = (e->font_size > 0 ? e->font_size : 13.333f) * 10.25f + e->pad_l + e->pad_r + e->border_width * 2.0f;
+        goto done;
+    }
+    if (e->has_aspect_ratio && e->aspect_ratio > 0.0f && e->has_css_height && !e->pct_h) {
+        result = css_outer_height(e, e->css_height) * e->aspect_ratio;
         goto done;
     }
 
-    if (e->display_mode == DISPLAY_TABLE && idx >= 0 && idx < elem_count) {
+    if (e->display_mode == DISPLAY_TABLE && idx >= 0 && idx < elem_count && !table_is_plain(idx)) {
         result = table_run(idx, 0, 0.0f, NULL);
         goto done;
     }
 
-    LUNA_FOR_KIDS(c, idx) {
+    LUNA_FOR_BOXES(c, idx) {
         LunaElement* ch = &elements[c];
-        if (!is_visible(c)) continue;
+        if (g_luna_web_compat && ch->ws_before && !inline_in_flow(ch)) space_due = 1;
+        if (!box_shown(&elements[c])) continue;
         if (ch->position_mode == POS_ABSOLUTE || ch->position_fixed) continue;
         /* A cyclic percentage is auto during intrinsic measurement. Its
            descendants still contribute max-content width: zeroing it makes
            centered column flex items collapse around width:100% children. */
-        float cw = intrinsic_content_width_at(ch, percent_basis);
+        float cw = ch->display_mode == DISPLAY_TABLE_CAPTION && g_luna_web_compat ? min_content_width(ch) : intrinsic_content_width_at(ch, percent_basis);
         if (ch->has_min_width && cw < ch->css_min_width) cw = ch->css_min_width;
         /* A percentage max-width is indefinite during intrinsic sizing.  It
            is resolved later by the containing flex/block formatting context. */
@@ -13671,7 +14801,7 @@ static float intrinsic_content_width_at(LunaElement* e, float percent_basis) {
             int row, cols = 1, rows;
             if (ch->has_grid_area) grid_area_lookup(e, ch->grid_area_name, &col, &row, &cols, &rows);
             if (col >= 0 && col < grid_cols && cols == 1) {
-                if (e->grid_col_type[col] == GRID_TRACK_MIN_CONTENT && !ch->has_css_width)
+                if (e->grid_cols->type[col] == GRID_TRACK_MIN_CONTENT && !ch->has_css_width)
                     cw = min_content_width(ch) + ch->margin_left + ch->margin_right;
                 grid_widths[col] = fmaxf(grid_widths[col], cw);
             }
@@ -13680,9 +14810,15 @@ static float intrinsic_content_width_at(LunaElement* e, float percent_basis) {
         if (cw > maxw) maxw = cw;
         if (ch->inline_level) {
             /* max-content of an inline run: its boxes side by side */
-            if (inline_run > 0.0f && (ch->ws_before || inline_leading_ws(c)))
-                inline_run += (e->font_size > 0 ? e->font_size : 16.0f) * 0.28f;
-            inline_run += cw;
+            if (g_luna_web_compat && cw <= 0.0f && strcmp(ch->type, "br")) { if (ch->ws_before) space_due = 1; }
+            else if (inline_run > 0.0f && (space_due || ch->ws_before || inline_leading_ws(c)) && !(space_due = 0))
+                inline_run += inline_space_width(e);
+            if (font_loaded && ch->white_space >= 2 && ch->anon_text && strchr(ch->text, '\n')) {
+                float lw[3];
+                text_lines_width(ch, lw);
+                maxw = fmaxf(maxw, inline_run + lw[0]);
+                inline_run = lw[1];
+            } else inline_run += cw;
             if (inline_run > maxw && e->display_mode != DISPLAY_FLEX && e->display_mode != DISPLAY_GRID)
                 maxw = inline_run;
         } else inline_run = 0.0f;
@@ -13691,14 +14827,15 @@ static float intrinsic_content_width_at(LunaElement* e, float percent_basis) {
     }
     if (n > 0) {
         int row = (e->display_mode == DISPLAY_FLEX && e->flex_direction == FLEX_DIR_ROW);
-        float inner = row ? total + e->flex_gap * (float)(n - 1) : maxw;
+        float inner = row ? total + e->grid_col_gap * (float)(n - 1) : maxw;
         if (intrinsic_grid) {
-            float gap = e->grid_col_gap > 0 ? e->grid_col_gap : e->flex_gap;
+            float gap = e->grid_col_gap;
             inner = gap * (float)(grid_cols - 1);
             for (int col = 0; col < grid_cols; col++) {
-                int type = e->grid_col_type[col];
-                inner += type == GRID_TRACK_PX ? e->grid_col_track[col] :
-                         fmaxf(grid_widths[col], e->grid_col_min[col]);
+                int type = e->grid_cols->type[col];
+                inner += type == GRID_TRACK_PX || type == GRID_TRACK_MINMAX_PX ? e->grid_cols->track[col] :
+                         type == GRID_TRACK_MINMAX_AUTO || type == GRID_TRACK_MINMAX ? fmaxf(grid_widths[col], e->grid_cols->min[col]) :
+                         type == GRID_TRACK_FIT ? fminf(grid_widths[col], e->grid_cols->track[col]) : grid_widths[col];
             }
         }
         /* Direct text alongside flex children is an anonymous item, not an
@@ -13706,7 +14843,7 @@ static float intrinsic_content_width_at(LunaElement* e, float percent_basis) {
            clip icon labels such as Wi-Fi or AC power state. */
         if (e->text[0]) {
             float text_width = element_text_run_width(e);
-            if (row) inner += text_width + e->flex_gap;
+            if (row) inner += text_width + e->grid_col_gap;
             else inner = fmaxf(inner, text_width);
         }
         result = inner + e->pad_l + e->pad_r + e->border_width * 2.0f;
@@ -13730,8 +14867,11 @@ static float intrinsic_content_width_at(LunaElement* e, float percent_basis) {
         }
         /* A line's leading white space is not painted; in a line of inline
          * boxes it is the collapsed space inline_flow puts before the box. */
-        while (*txt == ' ' || *txt == '\t') txt++;
-        float tw = measure_text_width(atlas, txt) + e->pad_l + e->pad_r +
+        float lines_w[3] = { 0.0f, 0.0f, 0.0f };
+        const int pre = e->white_space >= 2;
+        if (pre) text_lines_width(e, lines_w);
+        else while (*txt == ' ' || *txt == '\t') txt++;
+        float tw = (pre ? lines_w[2] : measure_text_width(atlas, txt)) + e->pad_l + e->pad_r +
                    e->border_width * 2.0f;
         g_text_letter_spacing = 0.0f;
         text_metrics_end();
@@ -13744,7 +14884,7 @@ static float intrinsic_content_width_at(LunaElement* e, float percent_basis) {
                  e->pad_l + e->pad_r + e->border_width * 2.0f;
         goto done;
     }
-    if (e->anon_text || (g_luna_web_compat && e->inline_level == 1))
+    if (e->anon_text || g_luna_web_compat)
         result = e->pad_l + e->pad_r + e->border_width * 2.0f;   /* nothing to show */
     else if (e->w > 0.0f && e->w < 200.0f && e->w != 100.0f)
         result = e->w;
@@ -13771,39 +14911,57 @@ static float min_content_width(LunaElement* e) {
     /* A replaced element contributes its own specified width even if it has
      * no text. Grid min-content tracks need that for icon wrappers. */
     if (e->has_css_width && !e->pct_w &&
-        (!strcmp(e->type, "svg") || !strcmp(e->type, "img")))
+        (g_luna_web_compat || !strcmp(e->type, "svg") || !strcmp(e->type, "img")))
         return css_outer_width(e, e->css_width);
     int idx = (int)(e - elements);
     if (idx >= 0 && idx < elem_count && g_min_content_width_valid[idx])
         return g_min_content_width_cache[idx];
 
+    if (e->white_space == 2 && g_luna_web_compat && e->display_mode != DISPLAY_TABLE) return intrinsic_content_width(e);
     float result = 0.0f, total = 0.0f, maxw = 0.0f;
     int n = 0;
-    if (e->display_mode == DISPLAY_TABLE && idx >= 0 && idx < elem_count) {
+    if (e->display_mode == DISPLAY_TABLE && idx >= 0 && idx < elem_count && !table_is_plain(idx)) {
         result = table_run(idx, 1, 0.0f, NULL);
         g_min_content_width_cache[idx] = result;
         g_min_content_width_valid[idx] = 1;
         return result;
     }
-    LUNA_FOR_KIDS(c, idx) {
+    LUNA_FOR_BOXES(c, idx) {
         LunaElement* ch = &elements[c];
-        if (!is_visible(c) ||
+        if (!box_shown(&elements[c]) ||
             ch->position_mode == POS_ABSOLUTE || ch->position_fixed) continue;
-        float cw = min_content_width(ch) + ch->margin_left + ch->margin_right;
-        if (ch->has_min_width) {
-            float mw = css_outer_width(ch, ch->css_min_width);
-            if (cw < mw) cw = mw;
-        }
+        float cw = min_content_width(ch);
+        if (ch->has_max_width && !ch->max_width_pct) cw = fminf(cw, css_outer_width(ch, ch->css_max_width));
+        if (ch->has_min_width && !ch->min_width_pct) cw = fmaxf(cw, css_outer_width(ch, ch->css_min_width));
+        cw += ch->margin_left + ch->margin_right;
         total += cw;
         if (cw > maxw) maxw = cw;
         n++;
     }
     if (n > 0) {
-        int row = (e->display_mode == DISPLAY_FLEX && e->flex_direction == FLEX_DIR_ROW);
-        float inner = row ? total + e->flex_gap * (float)(n - 1) : maxw;
-        if (row && e->text[0]) {
+        int row = (e->display_mode == DISPLAY_FLEX && e->flex_direction == FLEX_DIR_ROW) ||
+                  (e->white_space == 1 && has_inline_children(idx));
+        if (row && e->flex_wrap == FLEX_WRAP_WRAP && g_luna_web_compat && e->display_mode == DISPLAY_FLEX) row = 0;
+        float gap = e->display_mode == DISPLAY_FLEX ? e->grid_col_gap : 0.0f;
+        float inner = row ? total + gap * (float)(n - 1) : maxw;
+        if (e->display_mode == DISPLAY_GRID && e->grid_col_count > 1 && !e->grid_rep_n) {
+            int cols = e->grid_col_count, at = 0;          /* the widest item of each column */
+            float widths[MAX_GRID_TRACKS] = {0};
+            LUNA_FOR_BOXES(c, idx) {
+                LunaElement* ch = &elements[c];
+                if (!box_shown(ch) || ch->position_mode == POS_ABSOLUTE || ch->position_fixed) continue;
+                int col = ch->has_grid_col && ch->grid_col >= 0 ? ch->grid_col : at++ % cols;
+                if (col < cols && ch->grid_col_span == 1) widths[col] = fmaxf(widths[col], min_content_width(ch) + ch->margin_left + ch->margin_right);
+            }
+            float sum = e->grid_col_gap * (float)(cols - 1);
+            for (int c = 0; c < cols; c++)
+                sum += e->grid_cols->type[c] == GRID_TRACK_PX ? e->grid_cols->track[c] :
+                       e->grid_cols->type[c] == GRID_TRACK_MINMAX || e->grid_cols->type[c] == GRID_TRACK_MINMAX_AUTO ? e->grid_cols->min[c] : widths[c];
+            inner = sum;
+        }
+        if (row && e->text[0] && e->display_mode == DISPLAY_FLEX) {
             inner += element_text_run_width(e);
-            if (n > 0) inner += e->flex_gap;
+            if (n > 0) inner += e->grid_col_gap;
         }
         result = inner +
                  e->pad_l + e->pad_r + e->border_width * 2.0f;
@@ -13814,7 +14972,7 @@ static float min_content_width(LunaElement* e) {
         g_text_letter_spacing = e->letter_spacing;
         const char* s = e->text;
         float longest = 0.0f;
-        if (e->white_space) {
+        if (e->white_space == 1 || e->white_space == 2) {
             longest = font_loaded ? measure_text_width(atlas, s)
                                   : strlen(s) * (float)e->font_size * 0.55f;
         } else {
@@ -13845,10 +15003,6 @@ static float min_content_width(LunaElement* e) {
         g_min_content_width_valid[idx] = 1;
     }
     return result;
-}
-
-static float flex_content_width(LunaElement* ch) {
-    return intrinsic_content_width(ch);
 }
 
 static int is_out_of_flow(int idx) {
@@ -13883,47 +15037,22 @@ static void layout_block_container(int container_idx) {
         goto flowed;
     }
 
-    LUNA_FOR_KIDS(c, container_idx) {
-        if (!is_visible(c) || elements[c].position_fixed) continue;
+    LUNA_FOR_BOXES(c, container_idx) {
+        if (!box_shown(&elements[c]) || elements[c].position_fixed) continue;
         if (is_out_of_flow(c)) continue;
 
         LunaElement* ch = &elements[c];
         ch->flow_child = 1;
 
-        if (ch->css_float) {
-            ch->w = flow_float_width(ch, inner_w);
-        } else if (ch->pct_w) {
-            ch->w = css_percentage_width(ch, inner_w);
-        } else if (!ch->has_css_width) {
-            /* The browser UA stylesheet makes form controls inline-block.
-             * Their auto width is max-content; stretching every auto-width
-             * child here made a lone <button> fill its parent. */
-            int inline_control = strcmp(ch->type, "button") == 0 ||
-                                  strcmp(ch->type, "input") == 0 ||
-                                  strcmp(ch->type, "select") == 0 ||
-                                  strcmp(ch->type, "textarea") == 0;
-            if (inline_control) {
-                ch->w = intrinsic_content_width(ch);
-            } else if (ch->display_mode == DISPLAY_TABLE) {
-                /* An auto-width table shrinks to its content, no wider than
-                 * the containing block unless its columns cannot be narrower. */
-                float avail = inner_w - ch->margin_left - ch->margin_right;
-                float mx = intrinsic_content_width(ch), mn = min_content_width(ch);
-                ch->w = mx <= avail ? mx : (avail > mn ? avail : mn);
-            } else {
-                /* width:auto fills the containing block after ordinary
-                 * margins. Auto margins resolve to zero when width itself is
-                 * auto. */
-                ch->w = inner_w - ch->margin_left - ch->margin_right;
-                if (ch->w < 0.0f) ch->w = 0.0f;
-            }
-        }
+        ch->w = ch->css_float ? flow_float_width(ch, inner_w) : box_width(ch, inner_w, !box_is_control(ch));
 
         float border_y = y, left = 0.0f, band = inner_w;
         if (!ch->css_float) {
-            border_y += have_previous
-                ? collapse_vertical_margins(previous_bottom, ch->margin_top) : ch->margin_top;
-            border_y = fmaxf(border_y, flow_clearance(floats, float_count, ch->css_clear));
+            const float above = margin_used(c, 0);
+            border_y += have_previous ? collapse_vertical_margins(previous_bottom, above) :
+                        margin_first(container_idx, above);
+            const float clear = flow_clearance(floats, float_count, ch->css_clear);
+            if (clear > 0.0f) border_y = fmaxf(border_y, clear);
             int auto_width = !ch->has_css_width && !ch->pct_w;
             if (g_luna_web_compat && auto_width && block_wraps_floats(c)) {
                 inline_float_bounds(ch, floats, float_count, inner_w, border_y);
@@ -13937,17 +15066,7 @@ static void layout_block_container(int container_idx) {
             }
         }
 
-        if (!ch->has_css_height && !ch->pct_h) {
-            ch->h = aspect_height(ch) >= 0.0f ? aspect_height(ch) : flow_content_height(ch);
-        }
-        if (ch->has_min_height) {
-            float min_h = css_outer_height(ch, ch->css_min_height);
-            if (ch->h < min_h) ch->h = min_h;
-        }
-        if (ch->has_max_height) {
-            float max_h = resolved_max_height(ch, inner_h);
-            if (ch->h > max_h) ch->h = max_h;
-        }
+        ch->h = box_height(ch, inner_h);
 
         if (ch->css_float) {
             float start_y = y + previous_bottom;
@@ -13981,12 +15100,16 @@ static void layout_block_container(int container_idx) {
         /* Global position resolution adds margin_top once.  Store the
            pre-margin coordinate so the final border edge lands at border_y. */
         ch->rel_y = border_y - ch->margin_top;
+        if (g_luna_web_compat && have_previous && ch->h <= 0.0f) {
+            previous_bottom = collapse_vertical_margins(collapse_vertical_margins(previous_bottom, margin_used(c, 0)), ch->margin_bottom);
+            continue;
+        }
         y = border_y + ch->h;
-        previous_bottom = ch->margin_bottom;
+        previous_bottom = margin_used(c, 1);
         have_previous = 1;
     }
 
-    if (have_previous) y += previous_bottom;
+    if (have_previous && !margin_open(container_idx, 1)) y += previous_bottom;
 flowed:
 
     /* height:auto on absolute/fixed → shrink-wrap in-flow children (browser parity).
@@ -14055,8 +15178,50 @@ static void containing_block_rect(int cb_idx, float* ox, float* oy, float* cw, f
     if (*ch < 0.0f) *ch = 0.0f;
 }
 
-void update_layout() {
-    for (int i = 0; i < elem_count; i++) {
+/* An absolute box with no offsets stays where the flow would have put it.
+ * Sets rel_x / rel_y, which count from the containing block cb. */
+static void static_position(int idx, int cb, int set_x, int set_y) {
+    LunaElement* e = &elements[idx];
+    int p = e->parent_idx;
+    while (p >= 0 && elements[p].display_contents) p = elements[p].parent_idx;
+    if (p < 0) return;
+    LunaElement* par = &elements[p];
+    float inner_w = par->w - par->pad_l - par->pad_r - par->border_width * 2.0f, inner_h = par->h - par->pad_t - par->pad_b - par->border_width * 2.0f;
+    float x = par->border_width + par->pad_l, y = par->border_width + par->pad_t;
+    if (par->display_mode == DISPLAY_FLEX || par->display_mode == DISPLAY_GRID) {
+        int row = par->display_mode == DISPLAY_GRID || par->flex_direction == FLEX_DIR_ROW, cross = child_cross_align(e, par);
+        float fw = inner_w - e->w - e->margin_left - e->margin_right, fh = inner_h - e->h - e->margin_top - e->margin_bottom;
+        float main = par->justify_content == FLEX_JUSTIFY_CENTER ? 0.5f : par->justify_content == FLEX_JUSTIFY_END ? 1.0f : 0.0f;
+        float side = cross == FLEX_ALIGN_CENTER ? 0.5f : cross == FLEX_ALIGN_END ? 1.0f : 0.0f;
+        x += fw * (row ? main : side);
+        y += fh * (row ? side : main);
+    } else {
+        int prev = -1;
+        LUNA_FOR_BOXES(c, p) {
+            if (c >= idx) break;
+            const LunaElement* q = &elements[c];
+            if (box_shown(q) && q->position_mode != POS_ABSOLUTE && !q->position_fixed && !q->css_float && strcmp(q->type, "br")) prev = c;
+        }
+        if (prev >= 0) {
+            const LunaElement* q = &elements[prev];
+            if (q->inline_level && e->inline_level) { x = q->rel_x + q->margin_left + q->w + q->margin_right; y = q->rel_y; }
+            else y = q->rel_y + q->margin_top + q->h + q->margin_bottom;
+        }
+    }
+    for (int a = p; a >= 0 && a != cb; a = elements[a].parent_idx) {
+        const LunaElement* q = &elements[a];
+        x += q->rel_x + q->margin_left;
+        y += q->rel_y + q->margin_top;
+    }
+    if (cb >= 0) { x -= elements[cb].border_width; y -= elements[cb].border_width; }
+    if (set_x) e->rel_x = x;
+    if (set_y) e->rel_y = y;
+}
+
+/* Sizes and places what no container lays out: the root, and absolute and
+ * fixed boxes, whose containing block is settled by now. */
+static void layout_free_box(int i) {
+    for (int once = 0; once < 1; once++) {
         LunaElement* e = &elements[i];
         int par = e->parent_idx;
         float parent_w, parent_h;
@@ -14127,10 +15292,11 @@ void update_layout() {
             if (parent_h < 0.0f) parent_h = 0.0f;
         }
 
-        if (e->pct_w) e->w = css_percentage_width(e, parent_w);
+        box_edges(e, parent_w);
+        if (e->pct_w) e->w = g_luna_web_compat ? css_outer_width(e, css_percentage_width(e, parent_w)) : css_percentage_width(e, parent_w);
         if (e->pct_h) {
-            if (par >= 0 && !use_cb && !containing_height_definite(par)) e->h = flow_content_height(e);
-            else e->h = parent_h * e->raw_h + e->raw_h_off;
+            e->h = parent_h * e->raw_h + e->raw_h_off;
+            if (g_luna_web_compat) e->h = css_outer_height(e, e->h);
         }
 
         if (e->has_css_width && !e->pct_w) {
@@ -14240,6 +15406,21 @@ void update_layout() {
             }
             /* non-percentage top: rel_y already holds the top value */
         }
+        /* The height follows from the width, which both offsets may have set. */
+        if (!e->has_css_height && !e->pct_h && !(e->has_top && e->has_bottom) && !e->pos_overridden_y) {
+            e->h = box_height(e, parent_h);
+            if (e->has_bottom && !e->has_top)
+                e->rel_y = parent_h - e->h - (e->pct_bottom ? parent_h * e->raw_bottom + e->raw_bottom_off : e->bottom_val);
+        }
+        if (g_luna_web_compat && par >= 0 && (use_cb || e->position_fixed)) {
+            int free_x = !e->has_left && !e->has_right && !e->pos_overridden_x, free_y = !e->has_top && !e->has_bottom && !e->pos_overridden_y;
+            if (free_x || free_y) static_position(i, use_cb ? find_containing_block(i) : -1, free_x, free_y);
+            /* auto margins take what fixed insets and sizes leave */
+            if (e->has_left && e->has_right && (e->margin_left_auto || e->margin_right_auto) && (e->has_css_width || e->pct_w)) {
+                float room = parent_w - e->rel_x - (e->pct_right ? parent_w * e->raw_right + e->raw_right_off : e->right_val) - e->w;
+                if (room > 0.0f && e->margin_left_auto) e->rel_x += e->margin_right_auto ? room * 0.5f : room;
+            }
+        }
 
         if (e->position_fixed || par == -1) {
             e->x = e->rel_x + e->margin_left;
@@ -14254,327 +15435,710 @@ void update_layout() {
     }
 }
 
-static int child_cross_align(LunaElement* ch, LunaElement* cont, int row_mode) {
-    (void)row_mode;
-    int align = (ch->align_self >= 0) ? ch->align_self : cont->align_items;
-    if (align == FLEX_ALIGN_START) return 0;
-    if (align == FLEX_ALIGN_CENTER) return 1;
-    if (align == FLEX_ALIGN_END) return 2;
-    return 3;
+/* ── Box sizes ───────────────────────────────────────────────────────────
+ * Every formatting context sizes its boxes through these: a width against the
+ * containing block, then the height that width gives. */
+static float box_clamp_width(const LunaElement* e, float w, float basis) {
+    if (e->has_max_width) { float m = resolved_max_width(e, basis); if (w > m) w = m; }
+    if (e->has_min_width) {
+        float m = css_outer_width(e, e->min_width_pct ? e->raw_min_width * basis : e->css_min_width);
+        if (w < m) w = m;
+    }
+    return w > 0.0f ? w : 0.0f;
 }
 
-static void place_flex_cross(LunaElement* ch, LunaElement* cont, int row_mode,
-                             float pad, float inner_cross, float cross_len, int align) {
-    (void)cont;
-    if (row_mode) {
-        /* CSS align-items:stretch only applies when the cross size is auto. */
-        if (align == 3 && !(ch->css_positioned & 2) && !ch->has_css_height && !ch->pct_h) {
-            ch->h = inner_cross; ch->rel_y = pad; return;
+static float box_clamp_height(const LunaElement* e, float h, float basis) {
+    if (e->has_max_height && (!e->max_height_pct || basis >= 0.0f)) {
+        float m = resolved_max_height(e, basis);
+        if (h > m) h = m;
+    }
+    if (e->has_min_height) { float m = css_outer_height(e, e->css_min_height); if (h < m) h = m; }
+    return h > 0.0f ? h : 0.0f;
+}
+
+/* Shrink-to-fit: max-content, but no wider than avail unless it must. */
+static float box_fit_width(LunaElement* e, float avail) {
+    float w = intrinsic_content_width(e);
+    if (w <= avail) return w;
+    float mn = min_content_width(e);
+    return avail > mn ? avail : mn < w ? mn : w;
+}
+
+/* Percentage margins and paddings are shares of the containing block's width. */
+static void box_edges(LunaElement* e, float basis) {
+    if (!e->has_edge_pct) return;
+    float* edge[8] = { &e->margin_top, &e->margin_right, &e->margin_bottom, &e->margin_left, &e->pad_t, &e->pad_r, &e->pad_b, &e->pad_l };
+    for (int i = 0; i < 8; i++) if (e->edge_pct[i] != 0.0f) *edge[i] = e->edge_px[i] + e->edge_pct[i] * basis;
+}
+
+static int box_is_control(const LunaElement* e) {
+    return e->is_input || !strcmp(e->type, "button") || !strcmp(e->type, "input") ||
+           !strcmp(e->type, "select") || !strcmp(e->type, "textarea");
+}
+
+/* A width:auto box; fill: it takes the space there is. */
+static float box_auto_width(LunaElement* e, float basis, int fill) {
+    if (e->has_aspect_ratio && e->aspect_ratio > 0.0f && e->has_css_height && !e->pct_h)
+        return css_outer_height(e, e->css_height) * e->aspect_ratio;
+    float avail = fmaxf(0.0f, basis - e->margin_left - e->margin_right);
+    if (e->is_input && g_luna_web_compat && !(fill && e->display_mode == DISPLAY_FLEX)) {
+        float fs = e->font_size > 0 ? e->font_size : 13.333f;
+        return fs * 10.25f + e->pad_l + e->pad_r + e->border_width * 2.0f;
+    }
+    return fill && e->display_mode != DISPLAY_TABLE && !(g_luna_web_compat && e->width_fit) ? avail : box_fit_width(e, avail);
+}
+
+/* The border-box width of a box in a containing block `basis` wide. */
+static float box_width(LunaElement* e, float basis, int fill) {
+    float w;
+    box_edges(e, basis);
+    if (e->pct_w) w = g_luna_web_compat ? css_outer_width(e, css_percentage_width(e, basis)) : css_percentage_width(e, basis);
+    else if (e->has_css_width) w = css_outer_width(e, e->css_width);
+    else w = box_auto_width(e, basis, fill);
+    return box_clamp_width(e, w, basis);
+}
+
+/* Its border-box height once e->w is set; basis < 0: the containing block's
+ * height depends on this box. */
+static float box_height(LunaElement* e, float basis) {
+    float h;
+    if (e->has_css_height && !e->pct_h) h = css_outer_height(e, e->css_height);
+    else if (e->pct_h && basis >= 0.0f)
+        h = g_luna_web_compat ? css_outer_height(e, basis * e->raw_h + e->raw_h_off) : basis * e->raw_h + e->raw_h_off;
+    else if (e->has_aspect_ratio && e->aspect_ratio > 0.0f && e->w > 0.0f) h = e->w / e->aspect_ratio;
+    else {
+        h = flow_content_height(e);
+        if (e->is_input) {
+            float m = css_used_line_height(e) * (e->input_multiline ? 2.0f : 1.0f) + e->pad_t + e->pad_b + e->border_width * 2.0f;
+            if (h < m) h = m;
         }
-        if (!(ch->css_positioned & 2)) {
-            if (align == 1) ch->rel_y = pad + (inner_cross - cross_len) * 0.5f;
-            else if (align == 2) ch->rel_y = pad + inner_cross - cross_len;
-            else ch->rel_y = pad;
-        }
-    } else {
-        if (align == 3 && !(ch->css_positioned & 1) && !ch->has_css_width && !ch->pct_w) {
-            ch->w = inner_cross; ch->rel_x = pad; return;
-        }
-        if (!(ch->css_positioned & 1)) {
-            if (align == 1) ch->rel_x = pad + (inner_cross - cross_len) * 0.5f;
-            else if (align == 2) ch->rel_x = pad + inner_cross - cross_len;
-            else ch->rel_x = pad;
-        }
+    }
+    return box_clamp_height(e, h, basis);
+}
+
+/* Whether `height: <n>%` on a child of p means something.  CSS computes it to
+ * auto when p's own height comes from its content. */
+static int box_height_definite(int p) {
+    for (int guard = 0; guard < 256 && p >= 0; guard++) {
+        const LunaElement* e = &elements[p];
+        if (e->inline_level == 1 || e->display_contents) { p = e->parent_idx; continue; }
+        if (e->has_css_height || e->pct_h) return 1;      /* an indefinite percentage is gone by now */
+        if (e->parent_idx < 0) return 0;
+        if (e->position_mode == POS_ABSOLUTE || e->position_fixed) return e->has_top && e->has_bottom;
+        int up = e->parent_idx;
+        while (up >= 0 && elements[up].display_contents) up = elements[up].parent_idx;
+        if (up < 0) return 0;
+        const LunaElement* c = &elements[up];
+        int align = e->align_self >= 0 ? e->align_self : c->align_items;
+        if (c->display_mode == DISPLAY_GRID) return align == FLEX_ALIGN_STRETCH;
+        if (c->display_mode != DISPLAY_FLEX) return 0;
+        if (c->flex_direction == FLEX_DIR_ROW) return align == FLEX_ALIGN_STRETCH;
+        p = up;                                            /* a column: as definite as the container */
+    }
+    return 0;
+}
+
+static void resolve_percentage_heights(void) {
+    for (int i = 0; i < elem_count; i++) {
+        LunaElement* e = &elements[i];
+        if (e->pct_h_auto) { e->pct_h = 1; e->pct_h_auto = 0; }
+        if (!e->pct_h || !g_luna_web_compat || e->parent_idx < 0 ||
+            e->position_mode == POS_ABSOLUTE || e->position_fixed) continue;
+        if (!box_height_definite(e->parent_idx)) { e->pct_h = 0; e->pct_h_auto = 1; }
     }
 }
 
-static float flex_main_size(LunaElement* ch, int row_mode, float available_main) {
+static int child_cross_align(const LunaElement* ch, const LunaElement* cont) {
+    int align = ch->align_self >= 0 ? ch->align_self : cont->align_items;
+    return align == FLEX_ALIGN_START || align == FLEX_ALIGN_CENTER || align == FLEX_ALIGN_END ? align : FLEX_ALIGN_STRETCH;
+}
+
+/* justify-content / align-content: where the first item starts and what is
+ * added between two.  mode: a FLEX_JUSTIFY_* value. */
+static void distribute_free_space(float free_space, int n, int mode, float* start, float* between) {
+    *start = *between = 0.0f;
+    if (mode == FLEX_JUSTIFY_CENTER) *start = free_space * 0.5f;
+    else if (mode == FLEX_JUSTIFY_END) *start = free_space;
+    else if (free_space <= 0.0f || n < 1) return;
+    else if (mode == FLEX_JUSTIFY_SPACE_BETWEEN) *between = n > 1 ? free_space / (float)(n - 1) : 0.0f;
+    else if (mode == FLEX_JUSTIFY_SPACE_AROUND) { *between = free_space / (float)n; *start = *between * 0.5f; }
+    else if (mode == FLEX_JUSTIFY_SPACE_EVENLY) { *between = free_space / (float)(n + 1); *start = *between; }
+}
+
+static int align_content_as_justify(int a) {
+    switch (a) {
+    case FLEX_ALIGN_CENTER: return FLEX_JUSTIFY_CENTER;
+    case FLEX_ALIGN_END: return FLEX_JUSTIFY_END;
+    case FLEX_ALIGN_SPACE_BETWEEN: return FLEX_JUSTIFY_SPACE_BETWEEN;
+    case FLEX_ALIGN_SPACE_AROUND: return FLEX_JUSTIFY_SPACE_AROUND;
+    case FLEX_ALIGN_SPACE_EVENLY: return FLEX_JUSTIFY_SPACE_EVENLY;
+    default: return FLEX_JUSTIFY_START;
+    }
+}
+
+/* ── Flexbox ─────────────────────────────────────────────────────────── */
+typedef struct { int idx; float base, min, max, main, cross; unsigned char frozen; } FlexItem;
+typedef struct { int start, count; float cross; } FlexLine;
+
+static void flex_item_sizes(FlexItem* it, int row, float avail, int main_definite) {
+    LunaElement* ch = &elements[it->idx];
+    if (row) box_edges(ch, avail);
     float size;
-    if (available_main < 0.0f) available_main = 0.0f;
-
-    if (ch->has_flex_basis && !ch->flex_basis_auto) {
-        size = ch->flex_basis;
-    } else if (row_mode) {
-        /* Percentage flex sizes are definite against the flex container's
-         * content box. Falling back to intrinsic width here made width:100%
-         * items ignore their parent and could push sibling controls aside. */
-        if (ch->pct_w)
-            size = css_percentage_width(ch, available_main);
-        else if (ch->has_css_width)
-            size = css_outer_width(ch, ch->css_width);
-        else
-            size = flex_content_width(ch);
+    int by_basis = ch->has_flex_basis && !ch->flex_basis_auto && (!ch->flex_basis_pct || main_definite);
+    if (by_basis) {
+        size = ch->flex_basis_pct ? ch->flex_basis * avail : ch->flex_basis;
+        if (g_luna_web_compat) size = row ? css_outer_width(ch, size) : css_outer_height(ch, size);
+    } else if (row) {
+        if (ch->pct_w) size = g_luna_web_compat ? css_outer_width(ch, css_percentage_width(ch, avail)) : css_percentage_width(ch, avail);
+        else if (ch->has_css_width) size = css_outer_width(ch, ch->css_width);
+        else if (ch->is_input || ch->has_aspect_ratio) size = box_auto_width(ch, 1.0e7f, 0);
+        else size = intrinsic_content_width(ch);
     } else {
-        if (ch->pct_h)
-            size = available_main * ch->raw_h + ch->raw_h_off;
-        else if (ch->has_css_height)
-            size = css_outer_height(ch, ch->css_height);
-        else
-            size = flow_content_height(ch);
+        float mnh = ch->css_min_height; int has_min = ch->has_min_height, has_max = ch->has_max_height;
+        ch->has_min_height = ch->has_max_height = 0;       /* clamped below */
+        size = box_height(ch, main_definite ? avail : -1.0f);
+        ch->has_min_height = has_min; ch->has_max_height = has_max; ch->css_min_height = mnh;
     }
-
-    if (size < 0.0f) size = 0.0f;
-    if (row_mode) {
-        float min_w = css_outer_width(ch, ch->css_min_width);
-        float max_w = resolved_max_width(ch, available_main);
-        if (ch->has_min_width && size < min_w) size = min_w;
-        if (ch->has_max_width && size > max_w) size = max_w;
-    } else {
-        float min_h = css_outer_height(ch, ch->css_min_height);
-        float max_h = resolved_max_height(ch, available_main);
-        if (ch->has_min_height && size < min_h) size = min_h;
-        if (ch->has_max_height && size > max_h) size = max_h;
-    }
-    return size;
-}
-
-static float flex_min_main(LunaElement* ch, int row_mode) {
-    if (row_mode && ch->has_min_width) return css_outer_width(ch, ch->css_min_width);
-    if (!row_mode && ch->has_min_height) return css_outer_height(ch, ch->css_min_height);
-    /* A definite main-axis size must survive flex shrink.  Treating every
-       item without min-* as shrinkable to zero made fixed-height action rows
-       disappear from constrained dialogs (notably alert buttons). */
-    if (row_mode && ch->has_css_width && !ch->pct_w)
-        return ch->box_sizing == BOX_CONTENT
-            ? ch->css_width + ch->pad_l + ch->pad_r + ch->border_width * 2.0f
-            : ch->css_width;
-    if (!row_mode && ch->has_css_height && !ch->pct_h)
-        return ch->box_sizing == BOX_CONTENT
-            ? ch->css_height + ch->pad_t + ch->pad_b + ch->border_width * 2.0f
-            : ch->css_height;
-    /* CSS flexbox min-width/min-height:auto → content-based minimum when
-     * overflow is visible.  Clipped/scrollable items may shrink to zero so a
-     * constrained flex parent can still fit them.  Without the content
-     * minimum, a wrapping row such as #skin_cards was flex-shrunk below its
-     * packed height and then re-expanded during its own layout pass, leaving
-     * wallpaper/cursor rows overlapped in the Appearance panel. */
-    if (row_mode) {
-        if (overflow_clips(ch->overflow_x)) return 0.0f;
-        float content = min_content_width(ch);
-        if (ch->has_max_width && !ch->max_width_pct && content > ch->css_max_width)
-            content = ch->css_max_width;
-        return content;
-    }
-    if (overflow_clips(ch->overflow_y)) return 0.0f;
-    return flow_content_height(ch);
-}
-
-/* CSS: a flex item's cross size defaults to its content size unless it is
-   stretched. Resolve auto cross sizes from content so non-stretch alignment
-   doesn't inherit stale/parse-default dimensions. Returns the cross length. */
-/* available_cross: the line's cross size (alignment, stretch); pct_cross:
- * the container's, which percentages resolve against even in a wrapped line. */
-static float resolve_flex_cross_len(LunaElement* ch, int row_mode, int align,
-                                    float available_cross, float pct_cross) {
-    if (available_cross < 0.0f) available_cross = 0.0f;
-
-    if (row_mode) {
-        float hh = ch->h;
-        if (ch->pct_h && !(ch->css_positioned & 2)) {
-            hh = pct_cross * ch->raw_h + ch->raw_h_off;
-        } else if (align != 3 && !ch->has_css_height && !ch->pct_h &&
-                   !(ch->css_positioned & 2)) {
-            hh = flow_content_height(ch);
-            if (hh > available_cross) hh = available_cross;
+    it->base = size > 0.0f ? size : 0.0f;
+    it->max = 1.0e9f;
+    if (row ? ch->has_max_width : ch->has_max_height && (!ch->max_height_pct || main_definite))
+        it->max = row ? resolved_max_width(ch, avail) : resolved_max_height(ch, avail);
+    it->min = 0.0f;
+    if (row && ch->has_min_width)
+        it->min = css_outer_width(ch, ch->min_width_pct ? ch->raw_min_width * avail : ch->css_min_width);
+    else if (!row && ch->has_min_height) it->min = css_outer_height(ch, ch->css_min_height);
+    else if (!overflow_clips(row ? ch->overflow_x : ch->overflow_y)) {
+        /* min-width/min-height: auto -- the content, or the size asked for
+         * when that is smaller.  Applications (no web compatibility) rely on
+         * fixed sizes surviving a constrained dialog. */
+        int fixed = row ? ch->has_css_width && !ch->pct_w : ch->has_css_height && !ch->pct_h;
+        float asked = !fixed ? 1.0e9f : row ? css_outer_width(ch, ch->css_width) : css_outer_height(ch, ch->css_height);
+        if (fixed && !g_luna_web_compat) it->min = asked;
+        else {
+            float content = row ? min_content_width(ch) : by_basis || fixed || ch->pct_h ? flow_content_height(ch) : it->base;
+            it->min = content < asked ? content : asked;
         }
-        if (hh < 0.0f) hh = 0.0f;
-        float min_h = css_outer_height(ch, ch->css_min_height);
-        float max_h = resolved_max_height(ch, available_cross);
-        if (ch->has_min_height && hh < min_h) hh = min_h;
-        if (ch->has_max_height && hh > max_h) hh = max_h;
-        ch->h = hh;
-        return hh;
+        if (it->min > it->max) it->min = it->max;
     }
-
-    float ww = ch->w;
-    if (ch->pct_w && !(ch->css_positioned & 1)) {
-        ww = css_percentage_width(ch, pct_cross);
-    } else if (align != 3 && !ch->has_css_width && !ch->pct_w &&
-               !(ch->css_positioned & 1)) {
-        ww = flex_content_width(ch);
-        if (ww > available_cross) ww = available_cross;
-    }
-    if (ww < 0.0f) ww = 0.0f;
-    float min_w = css_outer_width(ch, ch->css_min_width);
-    float max_w = resolved_max_width(ch, available_cross);
-    if (ch->has_min_width && ww < min_w) ww = min_w;
-    if (ch->has_max_width && ww > max_w) ww = max_w;
-    ch->w = ww;
-    return ww;
+    if (it->max < it->min) it->max = it->min;
 }
 
-static void layout_flex_line(LunaElement* cont, int* kids, int n, int row_mode,
-                             float pad_main, float pad_cross,
-                             float inner_main, float inner_cross, float pct_cross, float gap) {
-    LUNA_SCRATCH(float, main_sz, elem_count + 1);
-    LUNA_SCRATCH(float, shrink_base, elem_count + 1);
-    float fixed_main = 0.0f;
-    int grow_n = 0;
-    float grow_sum = 0.0f;
+static float flex_margins(const LunaElement* ch, int row) {
+    return row ? ch->margin_left + ch->margin_right : ch->margin_top + ch->margin_bottom;
+}
+static float flex_clamp(const FlexItem* it, float v) { return v < it->min ? it->min : v > it->max ? it->max : v; }
 
-    /* Column flex: resolve the cross size (width) before measuring main size
-     * (height).  Wrapping row children such as #skin_cards need a definite
-     * width to pack lines; stretching after the height measure left them at a
-     * one-row intrinsic height and overlapped later Appearance sections. */
-    if (!row_mode) {
+/* CSS Flexbox 9.7: resolving flexible lengths. */
+static void flex_resolve_line(FlexItem* it, int n, int row, float inner, float gap) {
+    float space = inner - gap * (float)(n - 1), hyp = 0.0f, sum_base = 0.0f;
+    for (int k = 0; k < n; k++) {
+        const LunaElement* ch = &elements[it[k].idx];
+        space -= flex_margins(ch, row);
+        hyp += flex_clamp(&it[k], it[k].base);
+        sum_base += it[k].base;
+    }
+    int grow = hyp < space;
+    float initial = space;
+    for (int k = 0; k < n; k++) {
+        const LunaElement* ch = &elements[it[k].idx];
+        float h = flex_clamp(&it[k], it[k].base);
+        it[k].frozen = (grow ? ch->flex_grow : ch->flex_shrink) <= 0.0f || (grow ? it[k].base > h : it[k].base < h);
+        it[k].main = it[k].frozen ? h : it[k].base;
+        initial -= it[k].main;
+    }
+    for (int pass = 0; pass <= n; pass++) {
+        float left = space, factors = 0.0f, scaled = 0.0f;
+        int open = 0;
         for (int k = 0; k < n; k++) {
-            LunaElement* ch = &elements[kids[k]];
-            if (ch->css_positioned & 1) continue;
-            int align = child_cross_align(ch, cont, 0);
-            if (ch->pct_w) {
-                ch->w = css_percentage_width(ch, pct_cross);
-            } else if (align == 3 && !ch->has_css_width) {
-                ch->w = inner_cross;
-            }
+            const LunaElement* ch = &elements[it[k].idx];
+            left -= it[k].frozen ? it[k].main : it[k].base;
+            if (it[k].frozen) continue;
+            open++;
+            factors += grow ? ch->flex_grow : ch->flex_shrink;
+            scaled += ch->flex_shrink * it[k].base;
         }
-    }
-
-    for (int k = 0; k < n; k++) {
-        LunaElement* ch = &elements[kids[k]];
-        float ml = flex_main_size(ch, row_mode, inner_main);
-        float margin_before = row_mode ? ch->margin_left : ch->margin_top;
-        float margin_after = row_mode ? ch->margin_right : ch->margin_bottom;
-        main_sz[k] = ml;
-        shrink_base[k] = ml;
-        /* Sticky stays in-flow even if left/top insets were declared. */
-        int positioned = ch->position_sticky ? 0
-            : (row_mode ? (ch->css_positioned & 1) : (ch->css_positioned & 2));
-        if (!positioned && ch->flex_grow > 0) {
-            grow_n++;
-            grow_sum += ch->flex_grow;
-            fixed_main += ml + margin_before + margin_after;
-        } else {
-            fixed_main += ml + margin_before + margin_after;
-        }
-    }
-    fixed_main += gap * (float)(n > 0 ? n - 1 : 0);
-    float free_main = inner_main - fixed_main;
-    if (free_main > 0.0f) {
+        if (!open) break;
+        if (factors < 1.0f && fabsf(initial * factors) < fabsf(left)) left = initial * factors;
+        float violation = 0.0f;
         for (int k = 0; k < n; k++) {
-            LunaElement* ch = &elements[kids[k]];
-            int positioned = ch->position_sticky ? 0
-                : (row_mode ? (ch->css_positioned & 1) : (ch->css_positioned & 2));
-            if (!positioned && ch->flex_grow > 0 && grow_n > 0)
-                main_sz[k] += free_main * (ch->flex_grow / grow_sum);
+            if (it[k].frozen) continue;
+            const LunaElement* ch = &elements[it[k].idx];
+            float want = it[k].base;
+            if (grow && left > 0.0f) want += left * ch->flex_grow / factors;
+            else if (!grow && left < 0.0f && scaled > 0.0f) want += left * ch->flex_shrink * it[k].base / scaled;
+            it[k].main = flex_clamp(&it[k], want);
+            it[k].cross = it[k].main - want;               /* this pass's violation */
+            violation += it[k].cross;
         }
-    } else if (free_main < 0.0f) {
-        /* Repeat flex-shrink distribution whenever an item reaches its minimum.
-         * A one-pass clamp leaves unresolved overflow in the line and makes
-         * centered toolbars spill beyond their container at narrow widths. */
-        float overflow = -free_main;
-        LUNA_SCRATCH_ZERO(unsigned char, frozen, elem_count + 1);
+        for (int k = 0; k < n; k++)
+            if (!it[k].frozen && (fabsf(violation) < 0.001f || (violation > 0.0f ? it[k].cross > 0.0f : it[k].cross < 0.0f)))
+                it[k].frozen = 1;
+    }
+    (void)sum_base;
+}
 
-        for (int pass = 0; pass < n && overflow > 0.01f; pass++) {
-            float shrink_sum = 0.0f;
-            for (int k = 0; k < n; k++) {
-                LunaElement* ch = &elements[kids[k]];
-                int positioned = ch->position_sticky ? 0
-                    : (row_mode ? (ch->css_positioned & 1) : (ch->css_positioned & 2));
-                if (positioned || frozen[k] || ch->flex_shrink <= 0.0f) continue;
-                shrink_sum += ch->flex_shrink * shrink_base[k];
-            }
-            if (shrink_sum <= 0.0f) break;
+static void layout_inline_text_after_flex(LunaElement* cont, const int* kids, int n);
 
-            float reduced = 0.0f;
-            int clamped = 0;
-            for (int k = 0; k < n; k++) {
-                LunaElement* ch = &elements[kids[k]];
-                int positioned = ch->position_sticky ? 0
-                    : (row_mode ? (ch->css_positioned & 1) : (ch->css_positioned & 2));
-                if (positioned || frozen[k] || ch->flex_shrink <= 0.0f) continue;
+/* measure: only the content height at cont->w (the return value) and the
+ * widths of the items; -1 without items. */
+static int box_definite_cross(const LunaElement* c) {
+    return !g_luna_web_compat || c->has_css_height || c->pct_h || box_height_definite((int)(c - elements));
+}
 
-                float weight = ch->flex_shrink * shrink_base[k];
-                float wanted = overflow * (weight / shrink_sum);
-                float min_sz = flex_min_main(ch, row_mode);
-                float capacity = main_sz[k] - min_sz;
-                if (capacity < 0.0f) capacity = 0.0f;
-                float actual = wanted < capacity ? wanted : capacity;
-                main_sz[k] -= actual;
-                reduced += actual;
-
-                if (actual + 0.01f < wanted || main_sz[k] <= min_sz + 0.01f) {
-                    frozen[k] = 1;
-                    clamped = 1;
-                }
-            }
-
-            overflow -= reduced;
-            if (reduced <= 0.01f || !clamped) break;
-        }
+static float layout_flex(int container_idx, int measure) {
+    LunaElement* cont = &elements[container_idx];
+    int n = 0, ordered = 0;
+    LUNA_FOR_BOXES(c, container_idx) n++;
+    if (!n) return -1.0f;
+    LUNA_SCRATCH(FlexItem, items, n);
+    n = 0;
+    LUNA_FOR_BOXES(c, container_idx) {
+        LunaElement* ch = &elements[c];
+        if (!box_shown(ch) || ch->position_fixed || ch->position_mode == POS_ABSOLUTE) continue;
+        ch->flex_child = 1;
+        ch->flow_first_indent = 0.0f; ch->flow_wrapped = 0;
+        if (ch->flex_order) ordered = 1;
+        memset(&items[n], 0, sizeof items[n]);
+        items[n++].idx = c;
+    }
+    if (!n) return -1.0f;
+    for (int k = 1; ordered && k < n; k++) {               /* `order`: a stable sort */
+        FlexItem it = items[k];
+        int j = k - 1;
+        while (j >= 0 && elements[items[j].idx].flex_order > elements[it.idx].flex_order) { items[j + 1] = items[j]; j--; }
+        items[j + 1] = it;
+    }
+    int justify = cont->justify_content;
+    if (cont->flex_reverse) {
+        for (int a = 0, b = n - 1; a < b; a++, b--) { FlexItem t = items[a]; items[a] = items[b]; items[b] = t; }
+        justify = justify == FLEX_JUSTIFY_START ? FLEX_JUSTIFY_END : justify == FLEX_JUSTIFY_END ? FLEX_JUSTIFY_START : justify;
     }
 
-    float total = 0.0f;
+    const int row = cont->flex_direction == FLEX_DIR_ROW;
+    const float bw = cont->border_width;
+    float inner_w = fmaxf(0.0f, cont->w - cont->pad_l - cont->pad_r - bw * 2.0f);
+    float inner_h = measure ? 0.0f : fmaxf(0.0f, cont->h - cont->pad_t - cont->pad_b - bw * 2.0f);
+    const float gap_main = row ? cont->grid_col_gap : cont->grid_row_gap;
+    const float gap_cross = row ? cont->grid_row_gap : cont->grid_col_gap;
+    const int main_definite = row || !measure;
+    const float inner_main = row ? inner_w : inner_h, inner_cross = row ? inner_h : inner_w;
+
+    if (!row)                                               /* heights need the widths first */
+        for (int k = 0; k < n; k++) {
+            LunaElement* ch = &elements[items[k].idx];
+            int fill = child_cross_align(ch, cont) == FLEX_ALIGN_STRETCH && !ch->margin_left_auto && !ch->margin_right_auto;
+            ch->w = box_width(ch, inner_w, fill);
+        }
+    for (int k = 0; k < n; k++) flex_item_sizes(&items[k], row, inner_main, main_definite);
+
+    /* Lines.  A column wraps only against a definite height. */
+    int wraps = cont->flex_wrap == FLEX_WRAP_WRAP && (row || (!measure && (cont->has_css_height || cont->pct_h || (cont->has_top && cont->has_bottom))));
+    LUNA_SCRATCH(FlexLine, lines, n);
+    int line_n = 0;
+    float used = 0.0f;
     for (int k = 0; k < n; k++) {
-        LunaElement* ch = &elements[kids[k]];
-        total += main_sz[k] + (row_mode ? ch->margin_left + ch->margin_right
-                                        : ch->margin_top + ch->margin_bottom);
+        float outer = flex_clamp(&items[k], items[k].base) + flex_margins(&elements[items[k].idx], row);
+        if (!line_n || (wraps && used + gap_main + outer > inner_main + 0.5f)) {
+            lines[line_n++] = (FlexLine){ k, 0, 0.0f };
+            used = outer;
+        } else used += gap_main + outer;
+        lines[line_n - 1].count++;
     }
-    total += gap * (float)(n > 1 ? n - 1 : 0);
 
-    /* CSS flex auto margins share the remaining main-axis space across every
-     * auto side.  This supports both the common `margin-left:auto` push and
-     * true centering with `margin-left:auto; margin-right:auto`. */
-    int auto_margin_slots = 0;
-    for (int k = 0; k < n; k++) {
-        LunaElement* ch = &elements[kids[k]];
-        if (row_mode) {
-            auto_margin_slots += ch->margin_left_auto ? 1 : 0;
-            auto_margin_slots += ch->margin_right_auto ? 1 : 0;
-        } else {
-            auto_margin_slots += ch->margin_top_auto ? 1 : 0;
-            auto_margin_slots += ch->margin_bottom_auto ? 1 : 0;
+    float total_cross = 0.0f, max_main = 0.0f;
+    for (int l = 0; l < line_n; l++) {
+        FlexItem* it = &items[lines[l].start];
+        int m = lines[l].count;
+        if (main_definite) flex_resolve_line(it, m, row, inner_main, gap_main);
+        else for (int k = 0; k < m; k++) it[k].main = flex_clamp(&it[k], it[k].base);
+        float line_main = gap_main * (float)(m - 1), cross = 0.0f;
+        for (int k = 0; k < m; k++) {
+            LunaElement* ch = &elements[it[k].idx];
+            if (row) { ch->w = it[k].main; it[k].cross = box_height(ch, measure || !box_definite_cross(cont) ? -1.0f : inner_h); }
+            else it[k].cross = ch->w;
+            line_main += it[k].main + flex_margins(ch, row);
+            cross = fmaxf(cross, it[k].cross + flex_margins(ch, !row));
+        }
+        lines[l].cross = cross;
+        total_cross += cross + (l ? gap_cross : 0.0f);
+        max_main = fmaxf(max_main, line_main);
+    }
+    if (measure) {
+        float h = row ? total_cross : max_main;
+        if (row && cont->text[0]) h = fmaxf(h, css_used_line_height(cont));
+        return h;
+    }
+
+    /* Cross axis: one line fills the container, several share what is left. */
+    float cross_start = 0.0f, cross_between = 0.0f;
+    if (!wraps) lines[0].cross = inner_cross;
+    else {
+        float left = inner_cross - total_cross;
+        if (cont->align_content == FLEX_ALIGN_STRETCH) {
+            if (left > 0.0f) for (int l = 0; l < line_n; l++) lines[l].cross += left / (float)line_n;
+        } else distribute_free_space(left, line_n, align_content_as_justify(cont->align_content), &cross_start, &cross_between);
+    }
+
+    float cross_at = (row ? cont->pad_t : cont->pad_l) + bw + cross_start;
+    for (int l = 0; l < line_n; l++) {
+        FlexItem* it = &items[lines[l].start];
+        int m = lines[l].count, autos = 0;
+        float left = inner_main - gap_main * (float)(m - 1);
+        for (int k = 0; k < m; k++) {
+            const LunaElement* ch = &elements[it[k].idx];
+            left -= it[k].main + flex_margins(ch, row);
+            autos += row ? (ch->margin_left_auto != 0) + (ch->margin_right_auto != 0) : (ch->margin_top_auto != 0) + (ch->margin_bottom_auto != 0);
+        }
+        float auto_margin = autos && left > 0.0f ? left / (float)autos : 0.0f, start = 0.0f, between = 0.0f;
+        if (!autos || left < 0.0f) distribute_free_space(left, m, justify, &start, &between);
+        float at = (row ? cont->pad_l : cont->pad_t) + bw + start;
+        for (int k = 0; k < m; k++) {
+            LunaElement* ch = &elements[it[k].idx];
+            int align = child_cross_align(ch, cont);
+            int before = row ? ch->margin_left_auto : ch->margin_top_auto, after = row ? ch->margin_right_auto : ch->margin_bottom_auto;
+            int cbefore = row ? ch->margin_top_auto : ch->margin_left_auto, cafter = row ? ch->margin_bottom_auto : ch->margin_right_auto;
+            float room = lines[l].cross - flex_margins(ch, !row), cross = it[k].cross;
+            int cross_auto = row ? !ch->has_css_height && !ch->pct_h && !ch->has_aspect_ratio : !ch->has_css_width && !ch->pct_w;
+            if (align == FLEX_ALIGN_STRETCH && cross_auto && !cbefore && !cafter && row)
+                cross = box_clamp_height(ch, room, inner_h);
+            float off = align == FLEX_ALIGN_CENTER ? (room - cross) * 0.5f : align == FLEX_ALIGN_END ? room - cross : 0.0f;
+            if ((cbefore || cafter) && room > cross) off = cbefore ? (cafter ? (room - cross) * 0.5f : room - cross) : 0.0f;
+            if (before) at += auto_margin;
+            if (row) { ch->w = it[k].main; ch->h = cross; ch->rel_x = at; ch->rel_y = cross_at + off; }
+            else { ch->h = it[k].main; ch->rel_y = at; ch->rel_x = cross_at + off; }
+            at += it[k].main + flex_margins(ch, row) + gap_main + between + (after ? auto_margin : 0.0f);
+        }
+        cross_at += lines[l].cross + gap_cross + cross_between;
+    }
+
+    cont->has_inline_text_flow = 0;
+    if (cont->text[0]) {
+        LUNA_SCRATCH(int, kids, n);
+        for (int k = 0; k < n; k++) kids[k] = items[k].idx;
+        layout_inline_text_after_flex(cont, kids, n);
+    }
+    return 0.0f;
+}
+
+/* ── Grid ────────────────────────────────────────────────────────────── */
+typedef struct { float size, min, base, limit; int type; } GridTrack;
+typedef struct { int idx, at[2], span[2]; float lo, hi; unsigned char placed; } GridItem;  /* [0] columns, [1] rows */
+
+static int grid_track_flexible(const GridTrack* t) { return t->type == GRID_TRACK_FR || t->type == GRID_TRACK_MINMAX; }
+
+/* The explicit tracks of an axis, with repeat(auto-fill) expanded. */
+static int grid_explicit_tracks(const LunaElement* c, int rows, float inner, float gap, GridTrack* out, int cap) {
+    int n = rows ? c->grid_row_count : c->grid_col_count, count = 0;
+    if (n <= 0) return 0;
+    const float* size = rows ? c->grid_rows->track : c->grid_cols->track;
+    const float* min = rows ? c->grid_rows->min : c->grid_cols->min;
+    const int* type = rows ? c->grid_rows->type : c->grid_cols->type;
+    int rep_at = rows ? 0 : c->grid_rep_at, rep_n = rows ? 0 : c->grid_rep_n, times = 1;
+    if (rep_n > 0) {
+        float other = 0.0f, rep = 0.0f;
+        for (int i = 0; i < n; i++) {
+            float w = type[i] == GRID_TRACK_PX ? size[i] : type[i] == GRID_TRACK_PCT ? size[i] * inner : fmaxf(min[i], 0.0f);
+            if (i >= rep_at && i < rep_at + rep_n) rep += w + gap; else other += w + gap;
+        }
+        times = rep > 0.5f ? (int)((inner + gap - other + 0.01f) / rep) : 1;
+        if (times < 1) times = 1;
+    }
+    for (int i = 0; i < n && count < cap; i++) {
+        if (rep_n > 0 && i == rep_at) {
+            for (int t = 0; t < times; t++)
+                for (int j = 0; j < rep_n && count < cap; j++)
+                    out[count++] = (GridTrack){ size[i + j], min[i + j], 0, 0, type[i + j] };
+            i += rep_n - 1;
+        } else out[count++] = (GridTrack){ size[i], min[i], 0, 0, type[i] };
+    }
+    return count;
+}
+
+/* CSS Grid 12: track sizes from the items' contributions (lo: min-content,
+ * hi: max-content).  avail < 0: indefinite. */
+static void grid_size_tracks(GridTrack* t, int n, const GridItem* items, int item_n, int axis, float avail, float gap, int stretch) {
+    float gaps = gap * (float)(n > 0 ? n - 1 : 0), sum = 0.0f, flex = 0.0f;
+    for (int i = 0; i < n; i++) {
+        if (t[i].type == GRID_TRACK_PCT) {
+            if (avail >= 0.0f) { t[i].type = GRID_TRACK_PX; t[i].size *= avail; }
+            else t[i].type = GRID_TRACK_AUTO;
+        }
+        t[i].base = t[i].type == GRID_TRACK_PX ? t[i].size : t[i].min > 0.0f && t[i].type != GRID_TRACK_FR ? t[i].min : 0.0f;
+        t[i].limit = t[i].base;
+    }
+    for (int k = 0; k < item_n; k++) {                      /* items in one track */
+        const GridItem* it = &items[k];
+        if (it->span[axis] != 1) continue;
+        GridTrack* g = &t[it->at[axis]];
+        switch (g->type) {
+        case GRID_TRACK_PX: break;
+        case GRID_TRACK_MINMAX: break;                      /* a fixed minimum */
+        case GRID_TRACK_FR: case GRID_TRACK_MIN_CONTENT: g->base = fmaxf(g->base, it->lo); break;
+        case GRID_TRACK_MAX_CONTENT: g->base = fmaxf(g->base, it->hi); break;
+        case GRID_TRACK_MINMAX_AUTO: g->limit = fmaxf(g->limit, it->hi); break;
+        case GRID_TRACK_MINMAX_PX: if (g->min < 0.0f) g->base = fmaxf(g->base, it->lo); break;
+        case GRID_TRACK_FIT: g->base = fmaxf(g->base, it->lo); g->limit = fmaxf(g->limit, fminf(it->hi, g->size)); break;
+        default: g->base = fmaxf(g->base, it->lo); g->limit = fmaxf(g->limit, it->hi);
         }
     }
-    float remaining_main = inner_main - total;
-    float auto_margin_unit = (auto_margin_slots > 0 && remaining_main > 0.0f)
-        ? remaining_main / (float)auto_margin_slots : 0.0f;
+    for (int k = 0; k < item_n; k++) {                      /* spanning items: what is missing, shared out */
+        const GridItem* it = &items[k];
+        int from = it->at[axis], to = from + it->span[axis], open = 0, fr = 0;
+        if (it->span[axis] == 1) continue;
+        float have = gap * (float)(it->span[axis] - 1), have_hi = have;
+        for (int i = from; i < to && i < n; i++) {
+            have += t[i].base; have_hi += fmaxf(t[i].limit, t[i].base);
+            if (grid_track_flexible(&t[i])) fr++;
+            else if (t[i].type != GRID_TRACK_PX && t[i].type != GRID_TRACK_MINMAX_PX) open++;
+        }
+        if (fr && avail >= 0.0f) continue;                  /* the flexible tracks take it */
+        for (int i = from; i < to && i < n; i++) {
+            int takes = fr ? grid_track_flexible(&t[i]) : t[i].type != GRID_TRACK_PX && t[i].type != GRID_TRACK_MINMAX_PX;
+            if (!takes) continue;
+            float share = (float)(fr ? fr : open);
+            if (it->lo > have) t[i].base += (it->lo - have) / share;
+            if (it->hi > have_hi && !fr) t[i].limit = fmaxf(t[i].limit, t[i].base) + (it->hi - have_hi) / share;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        if (t[i].type == GRID_TRACK_MINMAX_PX) t[i].limit = t[i].size;
+        if (t[i].limit < t[i].base) t[i].limit = t[i].base;
+        sum += t[i].base;
+        if (grid_track_flexible(&t[i])) flex += t[i].size;
+    }
+    if (avail < 0.0f) {
+        float fr = 0.0f;
+        for (int i = 0; i < n; i++) if (!grid_track_flexible(&t[i])) t[i].base = t[i].limit;
+            else if (t[i].size > 0.0f) fr = fmaxf(fr, t[i].base / fmaxf(t[i].size, 1.0f));
+        for (int i = 0; i < n; i++) if (grid_track_flexible(&t[i])) t[i].base = fmaxf(t[i].base, fr * t[i].size);
+        return;
+    }
+    float left = avail - gaps - sum;
+    for (int pass = 0; pass < n && left > 0.01f; pass++) {  /* maximize */
+        int open = 0;
+        float given = 0.0f;
+        for (int i = 0; i < n; i++) if (!grid_track_flexible(&t[i]) && t[i].limit > t[i].base + 0.001f) open++;
+        if (!open) break;
+        float share = left / (float)open;
+        for (int i = 0; i < n; i++) {
+            if (grid_track_flexible(&t[i]) || t[i].limit <= t[i].base + 0.001f) continue;
+            float d = fminf(share, t[i].limit - t[i].base);
+            t[i].base += d; given += d;
+        }
+        left -= given;
+    }
+    if (flex > 0.0f) {                                      /* fr: the tracks whose content is larger keep it */
+        float room = avail - gaps, fr = 0.0f;
+        for (int i = 0; i < n; i++) if (!grid_track_flexible(&t[i])) room -= t[i].base;
+        LUNA_SCRATCH_ZERO(unsigned char, fixed, n);
+        for (int pass = 0; pass <= n; pass++) {
+            float r = room, f = 0.0f;
+            int again = 0;
+            for (int i = 0; i < n; i++) if (grid_track_flexible(&t[i])) { if (fixed[i]) r -= t[i].base; else f += t[i].size; }
+            fr = f > 0.0f ? fmaxf(0.0f, r) / fmaxf(f, 1.0f) : 0.0f;
+            for (int i = 0; i < n; i++)
+                if (grid_track_flexible(&t[i]) && !fixed[i] && t[i].base > fr * t[i].size + 0.001f) fixed[i] = 1, again = 1;
+            if (!again) break;
+        }
+        for (int i = 0; i < n; i++) if (grid_track_flexible(&t[i]) && !fixed[i]) t[i].base = fr * t[i].size;
+    } else if (stretch && left > 0.0f) {
+        int open = 0;
+        for (int i = 0; i < n; i++) open += t[i].type == GRID_TRACK_AUTO || t[i].type == GRID_TRACK_MINMAX_AUTO;
+        for (int i = 0; i < n; i++)
+            if (t[i].type == GRID_TRACK_AUTO || t[i].type == GRID_TRACK_MINMAX_AUTO) t[i].base += left / (float)open;
+    }
+}
 
-    float start = pad_main;
-    float use_gap = gap;
-    if (auto_margin_slots == 0) {
-        if (cont->justify_content == FLEX_JUSTIFY_CENTER)
-            start = pad_main + (inner_main - total) * 0.5f;
-        else if (cont->justify_content == FLEX_JUSTIFY_END)
-            start = pad_main + inner_main - total;
-        else if (cont->justify_content == FLEX_JUSTIFY_SPACE_BETWEEN && n > 1) {
-            float content = 0.0f;
-            for (int k = 0; k < n; k++) {
-                LunaElement* ch = &elements[kids[k]];
-                content += main_sz[k] + (row_mode ? ch->margin_left + ch->margin_right
-                                                   : ch->margin_top + ch->margin_bottom);
+/* A line number or span as given, resolved against n explicit tracks. */
+static int grid_resolve_line(int has, int at, int* span, int n) {
+    if (!has) { if (*span < 1) *span = 1; return -1; }
+    if (at < -1) { at = n + at + 2; if (at < 0) at = 0; }
+    if (*span < 0) { *span = n + *span + 1 - at; }
+    if (*span < 1) *span = 1;
+    return at;
+}
+
+static int grid_slot_free(const uint64_t* occ, int maj, int majs, int min, int mins) {
+    uint64_t mask = (mins >= 64 ? ~UINT64_C(0) : (UINT64_C(1) << mins) - 1u) << min;
+    for (int i = maj; i < maj + majs; i++) if (occ[i] & mask) return 0;
+    return 1;
+}
+static void grid_slot_take(uint64_t* occ, int maj, int majs, int min, int mins) {
+    uint64_t mask = (mins >= 64 ? ~UINT64_C(0) : (UINT64_C(1) << mins) - 1u) << min;
+    for (int i = maj; i < maj + majs; i++) occ[i] |= mask;
+}
+
+#define GRID_MINOR_MAX 64
+/* As layout_flex. */
+static float layout_grid(int container_idx, int measure) {
+    LunaElement* cont = &elements[container_idx];
+    int n = 0;
+    LUNA_FOR_BOXES(c, container_idx) n++;
+    if (!n) return -1.0f;
+    LUNA_SCRATCH(GridItem, items, n);
+    n = 0;
+    LUNA_FOR_BOXES(c, container_idx) {
+        LunaElement* ch = &elements[c];
+        if (!box_shown(ch) || ch->position_fixed || ch->position_mode == POS_ABSOLUTE) continue;
+        ch->grid_child = 1;
+        ch->flow_first_indent = 0.0f; ch->flow_wrapped = 0;
+        int k = n++;
+        while (k > 0 && elements[items[k - 1].idx].flex_order > ch->flex_order) { items[k] = items[k - 1]; k--; }
+        memset(&items[k], 0, sizeof items[k]);
+        items[k].idx = c;
+    }
+    if (!n) return -1.0f;
+
+    const float bw = cont->border_width;
+    float inner_w = fmaxf(0.0f, cont->w - cont->pad_l - cont->pad_r - bw * 2.0f);
+    float inner_h = measure ? -1.0f : fmaxf(0.0f, cont->h - cont->pad_t - cont->pad_b - bw * 2.0f);
+    const float gap[2] = { cont->grid_col_gap, cont->grid_row_gap };
+    GridTrack explicit_t[2][GRID_MINOR_MAX];
+    int count[2];
+    for (int a = 0; a < 2; a++) count[a] = grid_explicit_tracks(cont, a, inner_w, gap[a], explicit_t[a], GRID_MINOR_MAX);
+
+    /* Placement.  The major axis (rows, unless grid-auto-flow: column) grows
+     * as needed. */
+    const int maj = cont->grid_auto_flow & GRID_AUTO_FLOW_COLUMN ? 0 : 1, min = !maj;
+    const int dense = (cont->grid_auto_flow & GRID_AUTO_FLOW_DENSE) != 0;
+    int total[2] = { count[0] > 0 ? count[0] : 1, count[1] > 0 ? count[1] : 1 }, occ_n = total[maj] + 2;
+    for (int k = 0; k < n; k++) {
+        GridItem* it = &items[k];
+        const LunaElement* ch = &elements[it->idx];
+        int gc = -1, gr = -1, cs = 1, rs = 1;
+        if (ch->has_grid_area && ch->grid_area_name[0] && grid_area_lookup(cont, ch->grid_area_name, &gc, &gr, &cs, &rs)) {
+            it->at[0] = gc; it->at[1] = gr; it->span[0] = cs; it->span[1] = rs;
+        } else {
+            it->span[0] = ch->grid_col_span; it->span[1] = ch->grid_row_span;
+            it->at[0] = grid_resolve_line(ch->has_grid_col, ch->grid_col, &it->span[0], count[0]);
+            it->at[1] = grid_resolve_line(ch->has_grid_row, ch->grid_row, &it->span[1], count[1]);
+        }
+        if (it->span[min] > GRID_MINOR_MAX) it->span[min] = GRID_MINOR_MAX;
+        if (it->at[min] + it->span[min] > GRID_MINOR_MAX) it->at[min] = GRID_MINOR_MAX - it->span[min];
+        if (it->span[maj] > 1000) it->span[maj] = 1000;
+        if (it->at[maj] > 2000) it->at[maj] = 2000;
+        int end = (it->at[min] >= 0 ? it->at[min] : 0) + it->span[min];
+        if (end > total[min]) total[min] = end;
+        occ_n += it->span[maj];
+        if (it->at[maj] >= 0 && it->at[maj] + it->span[maj] > total[maj]) { occ_n += it->at[maj] + it->span[maj] - total[maj]; total[maj] = it->at[maj] + it->span[maj]; }
+    }
+    LUNA_SCRATCH_ZERO(uint64_t, occ, occ_n + 1);
+    for (int pass = 0; pass < 2; pass++)                    /* definite, then locked to a row */
+        for (int k = 0; k < n; k++) {
+            GridItem* it = &items[k];
+            if (it->at[maj] < 0 || (pass == 0) != (it->at[min] >= 0)) continue;
+            if (pass) {
+                int m = 0;
+                while (m + it->span[min] < total[min] && !grid_slot_free(occ, it->at[maj], it->span[maj], m, it->span[min])) m++;
+                it->at[min] = m;
             }
-            use_gap = (inner_main - content) / (float)(n - 1);
-            if (use_gap < 0.0f) use_gap = 0.0f;
-            start = pad_main;
+            grid_slot_take(occ, it->at[maj], it->span[maj], it->at[min], it->span[min]);
+            it->placed = 1;
         }
+    int cur_maj = 0, cur_min = 0;
+    for (int k = 0; k < n; k++) {
+        GridItem* it = &items[k];
+        if (it->placed) continue;
+        if (dense) cur_maj = cur_min = 0;
+        if (it->at[min] >= 0) {
+            if (it->at[min] < cur_min) cur_maj++;
+            cur_min = it->at[min];
+            while (cur_maj + it->span[maj] < occ_n && !grid_slot_free(occ, cur_maj, it->span[maj], cur_min, it->span[min])) cur_maj++;
+        } else for (;;) {
+            if (cur_min + it->span[min] > total[min]) { cur_min = 0; cur_maj++; }
+            if (cur_maj + it->span[maj] >= occ_n || grid_slot_free(occ, cur_maj, it->span[maj], cur_min, it->span[min])) break;
+            cur_min++;
+        }
+        it->at[maj] = cur_maj; it->at[min] = cur_min;
+        if (cur_maj + it->span[maj] <= occ_n) grid_slot_take(occ, cur_maj, it->span[maj], cur_min, it->span[min]);
+        if (cur_maj + it->span[maj] > total[maj]) total[maj] = cur_maj + it->span[maj];
+    }
+    if (cont->grid_rep_n > 0 && cont->grid_rep_fit) {       /* auto-fit drops the empty tracks at the end */
+        int last = 1;
+        for (int k = 0; k < n; k++) if (items[k].at[0] + items[k].span[0] > last) last = items[k].at[0] + items[k].span[0];
+        if (last < total[0]) total[0] = last;
     }
 
-    float cursor = start;
-    for (int k = 0; k < n; k++) {
-        LunaElement* ch = &elements[kids[k]];
-        int align = child_cross_align(ch, cont, row_mode);
-        float cross_len = resolve_flex_cross_len(ch, row_mode, align, inner_cross, pct_cross);
-        float auto_before = 0.0f, auto_after = 0.0f;
-        if (row_mode) {
-            if (ch->margin_left_auto) auto_before = auto_margin_unit;
-            if (ch->margin_right_auto) auto_after = auto_margin_unit;
-        } else {
-            if (ch->margin_top_auto) auto_before = auto_margin_unit;
-            if (ch->margin_bottom_auto) auto_after = auto_margin_unit;
+    LUNA_SCRATCH(GridTrack, cols, total[0]);
+    LUNA_SCRATCH(GridTrack, rows, total[1]);
+    GridTrack* tracks[2] = { cols, rows };
+    for (int a = 0; a < 2; a++)
+        for (int i = 0; i < total[a]; i++) {
+            if (i < count[a]) tracks[a][i] = explicit_t[a][i];
+            else if (a ? cont->has_grid_auto_rows : cont->has_grid_auto_columns)
+                tracks[a][i] = a ? (GridTrack){ cont->grid_auto_row_track, cont->grid_auto_row_min, 0, 0, cont->grid_auto_row_type }
+                                 : (GridTrack){ cont->grid_auto_col_track, cont->grid_auto_col_min, 0, 0, cont->grid_auto_col_type };
+            else tracks[a][i] = (GridTrack){ 0, 0, 0, 0, GRID_TRACK_AUTO };
         }
-        cursor += auto_before;
-        if (row_mode) {
-            if (!(ch->css_positioned & 1)) { ch->w = main_sz[k]; ch->rel_x = cursor; }
-            place_flex_cross(ch, cont, 1, pad_cross, inner_cross, cross_len, align);
-            if (!(ch->css_positioned & 1))
-                cursor += ch->margin_left + main_sz[k] + ch->margin_right + auto_after + use_gap;
-        } else {
-            if (!(ch->css_positioned & 2)) { ch->h = main_sz[k]; ch->rel_y = cursor; }
-            place_flex_cross(ch, cont, 0, pad_cross, inner_cross, cross_len, align);
-            if (!(ch->css_positioned & 2))
-                cursor += ch->margin_top + main_sz[k] + ch->margin_bottom + auto_after + use_gap;
+
+    /* Columns, then the widths of the items, then rows. */
+    for (int k = 0; k < n; k++) {
+        LunaElement* ch = &elements[items[k].idx];
+        float m = ch->margin_left + ch->margin_right;
+        int needs = 0;
+        for (int i = items[k].at[0]; i < items[k].at[0] + items[k].span[0] && i < total[0]; i++)
+            if (cols[i].type != GRID_TRACK_PX && cols[i].type != GRID_TRACK_MINMAX) needs = 1;
+        if (!needs) { items[k].lo = items[k].hi = 0.0f; continue; }
+        if (ch->has_css_width && !ch->pct_w) items[k].lo = items[k].hi = box_width(ch, inner_w, 0) + m;
+        else {
+            items[k].lo = (overflow_clips(ch->overflow_x) ? 0.0f : box_clamp_width(ch, min_content_width(ch), inner_w)) + m;
+            items[k].hi = box_clamp_width(ch, ch->has_aspect_ratio || ch->is_input ? box_auto_width(ch, 1.0e7f, 0) : intrinsic_content_width(ch), inner_w) + m;
+            if (ch->has_min_width && items[k].lo < css_outer_width(ch, ch->css_min_width) + m) items[k].lo = css_outer_width(ch, ch->css_min_width) + m;
+            if (items[k].hi < items[k].lo) items[k].hi = items[k].lo;
         }
     }
+    grid_size_tracks(cols, total[0], items, n, 0, inner_w, gap[0], cont->justify_content == FLEX_JUSTIFY_START);
+    for (int k = 0; k < n; k++) {
+        LunaElement* ch = &elements[items[k].idx];
+        float area = gap[0] * (float)(items[k].span[0] - 1);
+        for (int i = items[k].at[0]; i < items[k].at[0] + items[k].span[0] && i < total[0]; i++) area += cols[i].base;
+        int justify = ch->justify_self >= 0 ? ch->justify_self : cont->justify_items;
+        ch->w = box_width(ch, area, justify == FLEX_ALIGN_STRETCH && !ch->margin_left_auto && !ch->margin_right_auto);
+        items[k].lo = items[k].hi = box_height(ch, -1.0f) + ch->margin_top + ch->margin_bottom;
+    }
+    grid_size_tracks(rows, total[1], items, n, 1, inner_h, gap[1], cont->align_content == FLEX_ALIGN_STRETCH);
+    float used[2];
+    for (int a = 0; a < 2; a++) {
+        used[a] = gap[a] * (float)(total[a] - 1);
+        for (int i = 0; i < total[a]; i++) used[a] += tracks[a][i].base;
+    }
+    if (measure) return used[1];
+
+    float start[2], between[2];
+    distribute_free_space(inner_w - used[0], total[0], cont->justify_content, &start[0], &between[0]);
+    distribute_free_space(inner_h - used[1], total[1], align_content_as_justify(cont->align_content), &start[1], &between[1]);
+    if (inner_w < used[0]) start[0] = 0.0f;
+    if (inner_h < used[1]) start[1] = 0.0f;
+    start[0] += bw + cont->pad_l;
+    start[1] += bw + cont->pad_t;
+    for (int a = 0; a < 2; a++) {                           /* limit: the track's position from here on */
+        float at = start[a];
+        for (int i = 0; i < total[a]; i++) { tracks[a][i].limit = at; at += tracks[a][i].base + gap[a] + between[a]; }
+    }
+    for (int k = 0; k < n; k++) {
+        GridItem* it = &items[k];
+        LunaElement* ch = &elements[it->idx];
+        const GridTrack* c0 = &cols[it->at[0]]; const GridTrack* r0 = &rows[it->at[1]];
+        const GridTrack* c1 = &cols[it->at[0] + it->span[0] - 1 < total[0] ? it->at[0] + it->span[0] - 1 : total[0] - 1];
+        const GridTrack* r1 = &rows[it->at[1] + it->span[1] - 1 < total[1] ? it->at[1] + it->span[1] - 1 : total[1] - 1];
+        float aw = c1->limit + c1->base - c0->limit, ah = r1->limit + r1->base - r0->limit;
+        int ja = ch->justify_self >= 0 ? ch->justify_self : cont->justify_items;
+        int aa = ch->align_self >= 0 ? ch->align_self : cont->align_items;
+        ch->w = box_width(ch, aw, ja == FLEX_ALIGN_STRETCH && !ch->margin_left_auto && !ch->margin_right_auto);
+        float rx = aw - ch->margin_left - ch->margin_right, ry = ah - ch->margin_top - ch->margin_bottom;
+        if (aa == FLEX_ALIGN_STRETCH && !ch->has_css_height && !ch->pct_h && !ch->has_aspect_ratio && !ch->margin_top_auto && !ch->margin_bottom_auto)
+            ch->h = box_clamp_height(ch, ry, ah);
+        else ch->h = box_height(ch, ah);
+        float ox = ja == FLEX_ALIGN_CENTER ? (rx - ch->w) * 0.5f : ja == FLEX_ALIGN_END ? rx - ch->w : 0.0f;
+        float oy = aa == FLEX_ALIGN_CENTER ? (ry - ch->h) * 0.5f : aa == FLEX_ALIGN_END ? ry - ch->h : 0.0f;
+        if (ch->margin_left_auto) ox = fmaxf(0.0f, ch->margin_right_auto ? (rx - ch->w) * 0.5f : rx - ch->w);
+        else if (ch->margin_right_auto) ox = 0.0f;
+        if (ch->margin_top_auto) oy = fmaxf(0.0f, ch->margin_bottom_auto ? (ry - ch->h) * 0.5f : ry - ch->h);
+        else if (ch->margin_bottom_auto) oy = 0.0f;
+        ch->rel_x = c0->limit + ox;
+        ch->rel_y = r0->limit + oy;
+    }
+    return 0.0f;
 }
 
 /* The parser stores direct text after an inline child on the parent.  In a
@@ -14589,11 +16153,11 @@ static void layout_inline_text_after_flex(LunaElement* cont, const int* kids, in
     float text_w = element_text_run_width(cont);
     if (text_w <= 0.0f) return;
 
-    /* Direct text is an anonymous flex item in source order.  layout_flex_line
+    /* Direct text is an anonymous flex item in source order.  layout_flex
        initially positions only materialized element children; translate that
        group by exactly the missing anonymous-item width (and one gap) rather
        than allocating a synthetic DOM node. */
-    float anonymous_main = text_w + cont->flex_gap;
+    float anonymous_main = text_w + cont->grid_col_gap;
     float shift = 0.0f;
     if (cont->direct_text_before_children) {
         if (cont->justify_content == FLEX_JUSTIFY_START) shift = anonymous_main;
@@ -14604,14 +16168,13 @@ static void layout_inline_text_after_flex(LunaElement* cont, const int* kids, in
     }
     if (shift != 0.0f) {
         for (int k = 0; k < n; k++)
-            if (!(elements[kids[k]].css_positioned & 1)) elements[kids[k]].rel_x += shift;
+            elements[kids[k]].rel_x += shift;
     }
 
     float left = 1.0e30f;
     float right = -1.0e30f;
     for (int k = 0; k < n; k++) {
         LunaElement* ch = &elements[kids[k]];
-        if (ch->css_positioned & 1) continue;
         /* rel_x is the margin-box start; global position resolution adds the
            leading margin before reaching the child's border box. */
         float child_left = ch->rel_x;
@@ -14621,551 +16184,11 @@ static void layout_inline_text_after_flex(LunaElement* cont, const int* kids, in
     }
     if (left > right) return;
     cont->inline_text_x = cont->direct_text_before_children
-        ? left - cont->flex_gap - text_w
-        : right + cont->flex_gap;
+        ? left - cont->grid_col_gap - text_w
+        : right + cont->grid_col_gap;
     cont->inline_text_w = text_w;
     cont->has_inline_text_flow = 1;
 }
-
-static void layout_flex_container(int container_idx) {
-    LunaElement* cont = &elements[container_idx];
-    LUNA_SCRATCH(int, kids, elem_count + 1);
-    int n = 0;
-    LUNA_FOR_KIDS(c, container_idx) {
-        if (!is_visible(c) || elements[c].position_fixed) continue;
-        // Absolutely positioned children are out of flow — don't include in flex layout.
-        if (elements[c].position_mode == POS_ABSOLUTE) continue;
-        elements[c].flex_child = 1;
-        kids[n++] = c;
-    }
-    if (n == 0) return;
-    /* `order`: stable insertion sort, skipped in the common all-zero case. */
-    {
-        int any = 0;
-        for (int k = 0; k < n; k++) if (elements[kids[k]].flex_order) { any = 1; break; }
-        for (int k = 1; any && k < n; k++) {
-            int c = kids[k], o = elements[c].flex_order, j = k - 1;
-            while (j >= 0 && elements[kids[j]].flex_order > o) { kids[j + 1] = kids[j]; j--; }
-            kids[j + 1] = c;
-        }
-    }
-
-    int row_mode = (cont->flex_direction == FLEX_DIR_ROW);
-    float gap = cont->flex_gap;
-    float inner_w = cont->w - cont->pad_l - cont->pad_r - cont->border_width * 2.0f;
-    float inner_h = cont->h - cont->pad_t - cont->pad_b - cont->border_width * 2.0f;
-    if (inner_w < 0.0f) inner_w = 0.0f;
-    if (inner_h < 0.0f) inner_h = 0.0f;
-    /* min-width: <n>% is a share of this container. */
-    for (int k = 0; k < n; k++) {
-        LunaElement* ch = &elements[kids[k]];
-        if (ch->min_width_pct) ch->css_min_width = ch->raw_min_width * inner_w;
-    }
-    /* row-reverse / column-reverse: the items run from the far end. */
-    int reversed = cont->flex_reverse;
-    int saved_justify = cont->justify_content;
-    if (reversed) {
-        for (int a = 0, b = n - 1; a < b; a++, b--) { int t = kids[a]; kids[a] = kids[b]; kids[b] = t; }
-        if (saved_justify == FLEX_JUSTIFY_START) cont->justify_content = FLEX_JUSTIFY_END;
-        else if (saved_justify == FLEX_JUSTIFY_END) cont->justify_content = FLEX_JUSTIFY_START;
-    }
-    float inner_main = row_mode ? inner_w : inner_h;
-    float inner_cross = row_mode ? inner_h : inner_w;
-    /* Main axis runs along flex-direction; cross axis is perpendicular. */
-    float pad_main  = cont->border_width + (row_mode ? cont->pad_l : cont->pad_t);
-    float pad_cross = cont->border_width + (row_mode ? cont->pad_t : cont->pad_l);
-    float pad_cross_end = row_mode ? cont->pad_b : cont->pad_r;
-
-    /* A column wraps only against a definite height; auto grows instead. */
-    int col_wraps = !row_mode && (cont->has_css_height || cont->pct_h ||
-                                  (cont->has_top && cont->has_bottom));
-    if (cont->flex_wrap == FLEX_WRAP_NOWRAP || (!row_mode && !col_wraps)) {
-        layout_flex_line(cont, kids, n, row_mode, pad_main, pad_cross, inner_main, inner_cross,
-                         inner_cross, gap);
-        layout_inline_text_after_flex(cont, kids, n);
-        cont->justify_content = saved_justify;
-        return;
-    }
-
-    typedef struct { int start, count; float cross_sz; } FlexLineInfo;
-    FlexLineInfo lines[64];
-    int num_lines = 0;
-
-    int line_start = 0;
-    float line_main = 0.0f;
-    for (int k = 0; k <= n; k++) {
-        int flush = 0;
-        if (k < n) {
-            LunaElement* ch = &elements[kids[k]];
-            float item_main = flex_main_size(ch, row_mode, inner_main) +
-                              (line_main > 0.0f ? gap : 0.0f);
-            if (line_main > 0.0f && line_main + item_main > inner_main + 0.5f)
-                flush = 1;
-            else
-                line_main += item_main;
-        } else {
-            flush = 1;
-        }
-        if (!flush) continue;
-
-        int line_n = k - line_start;
-        if (line_n > 0 && num_lines < 64) {
-            float line_cross = 0.0f;
-            for (int li = 0; li < line_n; li++) {
-                LunaElement* ch = &elements[kids[line_start + li]];
-                /* Hypothetical cross size before stretch — prefer definite
-                 * height so wrap lines don't inherit a previous stretch. */
-                float ch_cross;
-                if (!row_mode) {         /* a column's cross size is its width */
-                    if (ch->pct_w) ch_cross = css_percentage_width(ch, inner_cross);
-                    else if (ch->has_css_width) ch_cross = css_outer_width(ch, ch->css_width);
-                    else ch_cross = intrinsic_content_width(ch);
-                    ch_cross += ch->margin_left + ch->margin_right;
-                    if (ch_cross > line_cross) line_cross = ch_cross;
-                    continue;
-                }
-                if (ch->has_css_height && !ch->pct_h)
-                    ch_cross = css_outer_height(ch, ch->css_height);
-                else if (ch->has_min_height)
-                    ch_cross = css_outer_height(ch, ch->css_min_height);
-                else
-                    ch_cross = flow_content_height(ch);
-                if (ch->has_min_height) {
-                    float mh = css_outer_height(ch, ch->css_min_height);
-                    if (ch_cross < mh) ch_cross = mh;
-                }
-                ch_cross += ch->margin_top + ch->margin_bottom;
-                if (ch_cross > line_cross) line_cross = ch_cross;
-            }
-            lines[num_lines].start = line_start;
-            lines[num_lines].count = line_n;
-            lines[num_lines].cross_sz = line_cross;
-            num_lines++;
-        }
-        line_start = k;
-        line_main = (k < n) ? flex_main_size(&elements[kids[k]], row_mode, inner_main) : 0.0f;
-    }
-
-    float total_cross = 0.0f;
-    for (int i = 0; i < num_lines; i++) {
-        total_cross += lines[i].cross_sz;
-        if (i > 0) total_cross += gap;
-    }
-    float cross_free = inner_cross - total_cross;
-    if (cross_free < 0.0f) cross_free = 0.0f;
-
-    float cross_start = pad_cross;
-    float cross_gap = gap;
-    if (cont->align_content == FLEX_ALIGN_CENTER)
-        cross_start = pad_cross + cross_free * 0.5f;
-    else if (cont->align_content == FLEX_ALIGN_END)
-        cross_start = pad_cross + cross_free;
-    else if (cont->align_content == FLEX_ALIGN_SPACE_BETWEEN && num_lines > 1) {
-        float content = 0.0f;
-        for (int i = 0; i < num_lines; i++) content += lines[i].cross_sz;
-        cross_gap = (inner_cross - content) / (float)(num_lines - 1);
-        if (cross_gap < 0.0f) cross_gap = 0.0f;
-        cross_start = pad_cross;
-    } else if (cont->align_content == FLEX_ALIGN_SPACE_AROUND && num_lines > 0) {
-        float content = 0.0f;
-        for (int i = 0; i < num_lines; i++) content += lines[i].cross_sz;
-        float slack = inner_cross - content;
-        if (slack < 0.0f) slack = 0.0f;
-        cross_start = pad_cross + slack / (float)(num_lines * 2);
-        cross_gap = gap + slack / (float)num_lines;
-    } else if (cont->align_content == FLEX_ALIGN_STRETCH && num_lines > 0) {
-        float extra = cross_free / (float)num_lines;
-        for (int i = 0; i < num_lines; i++)
-            lines[i].cross_sz += extra;
-    }
-
-    float cross_cursor = cross_start;
-    for (int i = 0; i < num_lines; i++) {
-        LUNA_SCRATCH(int, line_kids, elem_count + 1);
-        for (int li = 0; li < lines[i].count; li++)
-            line_kids[li] = kids[lines[i].start + li];
-        /* Stretch / align against THIS line's cross size, not the container. */
-        float line_cross = lines[i].cross_sz;
-        layout_flex_line(cont, line_kids, lines[i].count, row_mode, pad_main, pad_cross,
-                         inner_main, line_cross, inner_cross, gap);
-        if (cont->align_content == FLEX_ALIGN_STRETCH) {
-            for (int li = 0; li < lines[i].count; li++) {
-                LunaElement* ch = &elements[line_kids[li]];
-                if ((ch->css_positioned & 2) || child_cross_align(ch, cont, row_mode) != 3) continue;
-                if (row_mode && !ch->has_css_height && !ch->pct_h) ch->h = line_cross;
-                if (!row_mode && !ch->has_css_width && !ch->pct_w) ch->w = line_cross;
-            }
-        }
-        for (int li = 0; li < lines[i].count; li++) {
-            LunaElement* ch = &elements[line_kids[li]];
-            if (ch->css_positioned & 2) continue;
-            if (row_mode) ch->rel_y += cross_cursor - pad_cross;
-            else ch->rel_x += cross_cursor - pad_cross;
-        }
-        cross_cursor += lines[i].cross_sz;
-        if (i < num_lines - 1) cross_cursor += cross_gap;
-    }
-
-    /* A wrapping row container with auto height is as tall as its lines — unless its
-     * parent already gave it a height: a flex item that grows or has a flex-basis in a
-     * column parent is sized by that parent (`flex: 1 1 0; overflow: auto` is how a
-     * scrolling icon grid is written), and growing it to its content again would push
-     * everything below it out of the window and leave nothing to scroll. */
-    int sized_by_parent = 0;
-    if (cont->parent_idx >= 0 && cont->flex_child &&
-        (cont->flex_grow > 0.0f || cont->has_flex_basis)) {
-        const LunaElement* par = &elements[cont->parent_idx];
-        sized_by_parent = par->display_mode == DISPLAY_FLEX && par->flex_direction == FLEX_DIR_COLUMN;
-    }
-    if (cont->flex_wrap == FLEX_WRAP_WRAP && row_mode && !cont->has_css_height && !cont->pct_h &&
-        !sized_by_parent) {
-        float needed_h = cross_cursor + pad_cross_end;
-        if (cont->has_min_height && needed_h < cont->css_min_height)
-            needed_h = cont->css_min_height;
-        if (cont->has_max_height && !cont->max_height_pct &&
-            needed_h > cont->css_max_height)
-            needed_h = cont->css_max_height;
-        cont->h = needed_h;
-    }
-    layout_inline_text_after_flex(cont, kids, n);
-    cont->justify_content = saved_justify;
-}
-
-static void resolve_grid_tracks(float inner, int count, const float* track, const int* types,
-                                const float* mins, float gap, float* out_sizes) {
-    float fixed = 0.0f, fr_sum = 0.0f;
-    for (int i = 0; i < count; i++) {
-        if (types[i] == GRID_TRACK_FR || types[i] == GRID_TRACK_MINMAX)
-            fr_sum += track[i];
-        else
-            fixed += track[i];
-    }
-    fixed += gap * (float)(count > 0 ? count - 1 : 0);
-    float fr_unit = (fr_sum > 0.0f) ? (inner - fixed) / fr_sum : 0.0f;
-    if (fr_unit < 0.0f) fr_unit = 0.0f;
-    for (int i = 0; i < count; i++) {
-        if (types[i] == GRID_TRACK_FR)
-            out_sizes[i] = track[i] * fr_unit;
-        else if (types[i] == GRID_TRACK_MINMAX) {
-            float sz = track[i] * fr_unit;
-            if (sz < mins[i]) sz = mins[i];
-            out_sizes[i] = sz;
-        } else
-            out_sizes[i] = track[i];
-    }
-}
-
-static void grid_axis_align(float inner, int count, float* sizes, float gap, int mode,
-                            float* offset, float* out_gap) {
-    float total = 0.0f;
-    for (int i = 0; i < count; i++) total += sizes[i];
-    if (count > 1) total += gap * (float)(count - 1);
-    float slack = inner - total;
-    if (slack < 0.0f) slack = 0.0f;
-    *offset = 0.0f;
-    *out_gap = gap;
-    if (mode == FLEX_ALIGN_CENTER)
-        *offset = slack * 0.5f;
-    else if (mode == FLEX_ALIGN_END)
-        *offset = slack;
-    else if (mode == FLEX_ALIGN_STRETCH && count > 0 && slack > 0.0f) {
-        float extra = slack / (float)count;
-        for (int i = 0; i < count; i++) sizes[i] += extra;
-    } else if (mode == FLEX_ALIGN_SPACE_BETWEEN && count > 1) {
-        float content = 0.0f;
-        for (int i = 0; i < count; i++) content += sizes[i];
-        *out_gap = (inner - content) / (float)(count - 1);
-        if (*out_gap < 0.0f) *out_gap = 0.0f;
-    } else if (mode == FLEX_ALIGN_SPACE_AROUND && count > 0) {
-        float content = 0.0f;
-        for (int i = 0; i < count; i++) content += sizes[i];
-        float s = inner - content;
-        if (s < 0.0f) s = 0.0f;
-        *offset = s / (float)(count * 2);
-        *out_gap = gap + s / (float)count;
-    }
-}
-
-static int grid_can_place(int occ[MAX_GRID_AREA_ROWS][MAX_GRID_AREA_COLS],
-                          int rows, int cols, int r, int c, int rs, int cs) {
-    if (r < 0 || c < 0 || r + rs > rows || c + cs > cols) return 0;
-    for (int rr = r; rr < r + rs; rr++)
-        for (int cc = c; cc < c + cs; cc++)
-            if (occ[rr][cc]) return 0;
-    return 1;
-}
-
-static void grid_mark_cells(int occ[MAX_GRID_AREA_ROWS][MAX_GRID_AREA_COLS],
-                            int r, int c, int rs, int cs, int val) {
-    for (int rr = r; rr < r + rs && rr < MAX_GRID_AREA_ROWS; rr++)
-        for (int cc = c; cc < c + cs && cc < MAX_GRID_AREA_COLS; cc++)
-            occ[rr][cc] = val;
-}
-
-static int grid_find_auto_slot(int occ[MAX_GRID_AREA_ROWS][MAX_GRID_AREA_COLS],
-                               int rows, int cols, int rs, int cs,
-                               int col_flow, int dense, int* out_r, int* out_c) {
-    (void)dense;
-    if (col_flow) {
-        for (int cc = 0; cc < cols; cc++)
-            for (int rr = 0; rr < rows; rr++) {
-                if (grid_can_place(occ, rows, cols, rr, cc, rs, cs)) {
-                    *out_r = rr; *out_c = cc; return 1;
-                }
-            }
-    } else {
-        for (int rr = 0; rr < rows; rr++)
-            for (int cc = 0; cc < cols; cc++) {
-                if (grid_can_place(occ, rows, cols, rr, cc, rs, cs)) {
-                    *out_r = rr; *out_c = cc; return 1;
-                }
-            }
-    }
-    return 0;
-}
-
-static void grid_advance_cursor(int* ac, int* ar, int rs, int cs,
-                                int rows, int cols, int col_flow,
-                                int occ[MAX_GRID_AREA_ROWS][MAX_GRID_AREA_COLS]) {
-    for (int attempt = 0; attempt < rows * cols; attempt++) {
-        if (grid_can_place(occ, rows, cols, *ar, *ac, rs, cs)) return;
-        if (col_flow) {
-            *ar += rs;
-            if (*ar + rs > rows) { *ar = 0; *ac += cs; }
-        } else {
-            *ac += cs;
-            if (*ac + cs > cols) { *ac = 0; *ar += rs; }
-        }
-        if (*ac >= cols) *ac = 0;
-        if (*ar >= rows) *ar = 0;
-    }
-}
-
-static void place_grid_item(LunaElement* ch, LunaElement* cont,
-                            float cx, float cy, float cw, float chh) {
-    int jalign = (ch->justify_self >= 0) ? ch->justify_self : cont->justify_items;
-    int aalign = (ch->align_self >= 0) ? ch->align_self : cont->align_items;
-    float item_w = ch->w;
-    float item_h = ch->h;
-    if (jalign == FLEX_ALIGN_STRETCH && !(ch->css_positioned & 1)) item_w = cw;
-    if (aalign == FLEX_ALIGN_STRETCH && !(ch->css_positioned & 2)) item_h = chh;
-    float off_x = 0.0f, off_y = 0.0f;
-    if (jalign == FLEX_ALIGN_CENTER) off_x = (cw - item_w) * 0.5f;
-    else if (jalign == FLEX_ALIGN_END) off_x = cw - item_w;
-    if (aalign == FLEX_ALIGN_CENTER) off_y = (chh - item_h) * 0.5f;
-    else if (aalign == FLEX_ALIGN_END) off_y = chh - item_h;
-    if (off_x < 0.0f) off_x = 0.0f;
-    if (off_y < 0.0f) off_y = 0.0f;
-    if (!(ch->css_positioned & 1)) { ch->rel_x = cx + off_x; ch->w = item_w; }
-    if (!(ch->css_positioned & 2)) { ch->rel_y = cy + off_y; ch->h = item_h; }
-}
-
-typedef struct {
-    int idx, gc, gr, cspan, rspan;
-} GridPlace;
-
-static void layout_grid_container(int container_idx) {
-    LunaElement* cont = &elements[container_idx];
-    int tmpl_cols = cont->grid_col_count;
-    int tmpl_rows = cont->grid_row_count;
-    if (tmpl_cols < 1) tmpl_cols = cont->has_grid_auto_columns ? 0 : 1;
-    if (tmpl_rows < 1) tmpl_rows = cont->has_grid_auto_rows ? 0 : 1;
-
-    float pad_l = cont->border_width + cont->pad_l;
-    float pad_t = cont->border_width + cont->pad_t;
-    float pad_r = cont->border_width + cont->pad_r;
-    float pad_b = cont->border_width + cont->pad_b;
-    float col_gap = cont->grid_col_gap > 0.0f ? cont->grid_col_gap : cont->flex_gap;
-    float row_gap = cont->grid_row_gap > 0.0f ? cont->grid_row_gap : cont->flex_gap;
-
-    int col_flow = (cont->grid_auto_flow & GRID_AUTO_FLOW_COLUMN) != 0;
-    int dense = (cont->grid_auto_flow & GRID_AUTO_FLOW_DENSE) != 0;
-    int occupied[MAX_GRID_AREA_ROWS][MAX_GRID_AREA_COLS];
-    memset(occupied, 0, sizeof(occupied));
-
-    LUNA_SCRATCH(GridPlace, places, elem_count + 1);
-    int place_n = 0;
-    int auto_col = 0, auto_row = 0;
-    int max_col_end = tmpl_cols > 0 ? tmpl_cols : 1;
-    int max_row_end = tmpl_rows > 0 ? tmpl_rows : 1;
-
-    LUNA_FOR_KIDS(c, container_idx) {
-        if (!is_visible(c) || elements[c].position_fixed) continue;
-        if (elements[c].position_mode == POS_ABSOLUTE) continue;
-        LunaElement* ch = &elements[c];
-        ch->grid_child = 1;
-
-        int cspan = ch->grid_col_span > 0 ? ch->grid_col_span : 1;
-        int rspan = ch->grid_row_span > 0 ? ch->grid_row_span : 1;
-        int gc = ch->has_grid_col ? ch->grid_col : -1;
-        int gr = ch->has_grid_row ? ch->grid_row : -1;
-        if (ch->has_grid_area && ch->grid_area_name[0])
-            grid_area_lookup(cont, ch->grid_area_name, &gc, &gr, &cspan, &rspan);
-
-        int auto_place = !ch->has_grid_col && !ch->has_grid_row && !ch->has_grid_area;
-        /* Normal-flow grid auto-placement grows implicit tracks.  Without
-         * this, a one-column grid kept wrapping its cursor back to row zero,
-         * so every About spec card occupied the same cell. */
-        if (auto_place && !dense) {
-            if (col_flow) {
-                if (auto_col >= max_col_end && max_col_end < MAX_GRID_AREA_COLS)
-                    max_col_end = auto_col + cspan;
-            } else {
-                if (auto_row >= max_row_end && max_row_end < MAX_GRID_AREA_ROWS)
-                    max_row_end = auto_row + rspan;
-            }
-        }
-        int work_cols = max_col_end > 0 ? max_col_end : MAX_GRID_AREA_COLS;
-        int work_rows = max_row_end > 0 ? max_row_end : MAX_GRID_AREA_ROWS;
-        if (work_cols > MAX_GRID_AREA_COLS) work_cols = MAX_GRID_AREA_COLS;
-        if (work_rows > MAX_GRID_AREA_ROWS) work_rows = MAX_GRID_AREA_ROWS;
-
-        if (auto_place) {
-            if (dense) {
-                int found = 0;
-                for (int attempt = 0; attempt < 32 && !found; attempt++) {
-                    work_cols = max_col_end > 0 ? max_col_end : 1;
-                    work_rows = max_row_end > 0 ? max_row_end : 1;
-                    if (work_cols > MAX_GRID_AREA_COLS) work_cols = MAX_GRID_AREA_COLS;
-                    if (work_rows > MAX_GRID_AREA_ROWS) work_rows = MAX_GRID_AREA_ROWS;
-                    if (grid_find_auto_slot(occupied, work_rows, work_cols, rspan, cspan, col_flow, 1, &gr, &gc)) {
-                        found = 1;
-                        break;
-                    }
-                    if (col_flow) {
-                        max_row_end++;
-                        if (max_row_end > MAX_GRID_AREA_ROWS) break;
-                    } else {
-                        max_col_end++;
-                        if (max_col_end > MAX_GRID_AREA_COLS) break;
-                    }
-                }
-                if (!found) continue;
-            } else {
-                grid_advance_cursor(&auto_col, &auto_row, rspan, cspan, work_rows, work_cols, col_flow, occupied);
-                gc = auto_col;
-                gr = auto_row;
-            }
-        }
-
-        if (gc < 0) gc = 0;
-        if (gr < 0) gr = 0;
-
-        if (auto_place && !dense) {
-            if (col_flow) {
-                auto_row = gr + rspan;
-                if (auto_row + rspan > work_rows) { auto_row = 0; auto_col = gc + cspan; }
-            } else {
-                auto_col = gc + cspan;
-                if (auto_col + cspan > work_cols) { auto_col = 0; auto_row = gr + rspan; }
-            }
-        }
-
-        int col_end = gc + cspan;
-        int row_end = gr + rspan;
-        if (col_end > max_col_end) max_col_end = col_end;
-        if (row_end > max_row_end) max_row_end = row_end;
-
-        int pc = col_end > MAX_GRID_AREA_COLS ? MAX_GRID_AREA_COLS : col_end;
-        int pr = row_end > MAX_GRID_AREA_ROWS ? MAX_GRID_AREA_ROWS : row_end;
-        grid_mark_cells(occupied, gr, gc, rspan, cspan, 1);
-
-        if (place_n < MAX_ELEMENTS) {
-            places[place_n].idx = c;
-            places[place_n].gc = gc;
-            places[place_n].gr = gr;
-            places[place_n].cspan = cspan;
-            places[place_n].rspan = rspan;
-            place_n++;
-        }
-        (void)pc; (void)pr;
-    }
-
-    int cols = max_col_end;
-    int rows = max_row_end;
-    if (cols < 1) cols = 1;
-    if (rows < 1) rows = 1;
-    if (cols > MAX_GRID_AREA_COLS) cols = MAX_GRID_AREA_COLS;
-    if (rows > MAX_GRID_AREA_ROWS) rows = MAX_GRID_AREA_ROWS;
-
-    float inner_w = cont->w - pad_l - pad_r;
-    float inner_h = cont->h - pad_t - pad_b;
-    if (inner_w < 0.0f) inner_w = 0.0f;
-    if (inner_h < 0.0f) inner_h = 0.0f;
-
-    float col_sz[MAX_GRID_TRACKS], row_sz[MAX_GRID_TRACKS];
-    float col_tr[MAX_GRID_TRACKS], row_tr[MAX_GRID_TRACKS];
-    int col_ty[MAX_GRID_TRACKS], row_ty[MAX_GRID_TRACKS];
-    float col_mn[MAX_GRID_TRACKS], row_mn[MAX_GRID_TRACKS];
-
-    for (int i = 0; i < cols; i++) {
-        if (i < tmpl_cols && tmpl_cols > 0) {
-            col_tr[i] = cont->grid_col_track[i];
-            col_ty[i] = cont->grid_col_type[i];
-            col_mn[i] = cont->grid_col_min[i];
-        } else {
-            col_tr[i] = cont->has_grid_auto_columns ? cont->grid_auto_col_track : 1.0f;
-            col_ty[i] = cont->has_grid_auto_columns ? cont->grid_auto_col_type : GRID_TRACK_FR;
-            col_mn[i] = cont->has_grid_auto_columns ? cont->grid_auto_col_min : 0.0f;
-        }
-        if (col_ty[i] == GRID_TRACK_PX && col_tr[i] <= 0.0f) col_tr[i] = inner_w / (float)cols;
-    }
-    for (int i = 0; i < rows; i++) {
-        if (i < tmpl_rows && tmpl_rows > 0) {
-            row_tr[i] = cont->grid_row_track[i];
-            row_ty[i] = cont->grid_row_type[i];
-            row_mn[i] = cont->grid_row_min[i];
-        } else {
-            row_tr[i] = cont->has_grid_auto_rows ? cont->grid_auto_row_track : 1.0f;
-            row_ty[i] = cont->has_grid_auto_rows ? cont->grid_auto_row_type : GRID_TRACK_FR;
-            row_mn[i] = cont->has_grid_auto_rows ? cont->grid_auto_row_min : 0.0f;
-        }
-        if (row_ty[i] == GRID_TRACK_PX && row_tr[i] <= 0.0f) row_tr[i] = inner_h / (float)rows;
-    }
-
-    for (int col = 0; col < cols; col++) {
-        if (col_ty[col] < GRID_TRACK_MIN_CONTENT) continue;
-        float width = col_mn[col];
-        for (int p = 0; p < place_n; p++) {
-            if (places[p].gc != col || places[p].cspan != 1) continue;
-            LunaElement* child = &elements[places[p].idx];
-            float content = child->has_css_width && !child->pct_w ? css_outer_width(child, child->css_width) :
-                col_ty[col] == GRID_TRACK_MIN_CONTENT ? min_content_width(child) : intrinsic_content_width(child);
-            width = fmaxf(width, content + child->margin_left + child->margin_right);
-        }
-        col_tr[col] = width;
-        col_ty[col] = GRID_TRACK_PX;
-    }
-    resolve_grid_tracks(inner_w, cols, col_tr, col_ty, col_mn, col_gap, col_sz);
-    resolve_grid_tracks(inner_h, rows, row_tr, row_ty, row_mn, row_gap, row_sz);
-
-    float row_off = 0.0f, col_off = 0.0f;
-    float use_row_gap = row_gap, use_col_gap = col_gap;
-    grid_axis_align(inner_h, rows, row_sz, row_gap, cont->align_content, &row_off, &use_row_gap);
-    grid_axis_align(inner_w, cols, col_sz, col_gap, cont->justify_content, &col_off, &use_col_gap);
-
-    for (int pi = 0; pi < place_n; pi++) {
-        GridPlace* pl = &places[pi];
-        LunaElement* ch = &elements[pl->idx];
-        int gc = pl->gc, gr = pl->gr;
-        int cspan = pl->cspan, rspan = pl->rspan;
-        if (gc + cspan > cols) gc = cols - cspan;
-        if (gr + rspan > rows) gr = rows - rspan;
-        if (gc < 0) gc = 0;
-        if (gr < 0) gr = 0;
-
-        float cx = pad_l + col_off, cy = pad_t + row_off, cw = 0.0f, chh = 0.0f;
-        for (int i = 0; i < gc; i++) cx += col_sz[i] + use_col_gap;
-        for (int i = 0; i < gr; i++) cy += row_sz[i] + use_row_gap;
-        for (int i = gc; i < gc + cspan && i < cols; i++) cw += col_sz[i];
-        for (int i = gr; i < gr + rspan && i < rows; i++) chh += row_sz[i];
-        cw += use_col_gap * (float)(cspan - 1);
-        chh += use_row_gap * (float)(rspan - 1);
-
-        place_grid_item(ch, cont, cx, cy, cw, chh);
-    }
-}
-
 
 /* ── Tables ───────────────────────────────────────────────────────────────
  * Rows and cells are laid out by the table, in one place: columns from the
@@ -15185,22 +16208,36 @@ static int tbl_span(const LunaElement* e, const char* name) {
     return n < 1 ? 1 : n > 64 ? 64 : n;
 }
 
+/* display:table around ordinary content (a <figure>, say): one cell, which is
+ * a block as wide as what it holds. */
+static int table_is_plain(int idx) {
+    if (!g_luna_web_compat) return 0;
+    LUNA_FOR_KIDS(k, idx) {
+        const int d = elements[k].display_mode;
+        if (d == DISPLAY_TABLE_ROW || d == DISPLAY_TABLE_GROUP || d == DISPLAY_TABLE_CELL) return 0;
+    }
+    return 1;
+}
+
 static float table_run(int tidx, int mode, float W, float* out_h) {
     LunaElement* tbl = &elements[tidx];
     const float sp = tbl->tbl_spacing_set ? tbl->tbl_spacing : 2.0f;
     const float bp_x = tbl->border_width * 2.0f + tbl->pad_l + tbl->pad_r;
-    int nrows = 0, ncells = 0, caption = -1;
+    int nrows = 0, ncells = 0, caption = -1, bare = 0;     /* bare: the cells have no row, the table is it */
     LUNA_FOR_KIDS(k, tidx) {
         const LunaElement* ke = &elements[k];
-        if (!is_visible(k)) continue;
-        if (ke->display_mode == DISPLAY_TABLE_ROW) { nrows++; LUNA_FOR_KIDS(c, k) if (is_visible(c)) ncells++; }
+        if (!box_shown(&elements[k])) continue;
+        if (ke->display_mode == DISPLAY_TABLE_ROW) { nrows++; LUNA_FOR_KIDS(c, k) if (box_shown(&elements[c])) ncells++; }
         else if (ke->display_mode == DISPLAY_TABLE_GROUP) {
-            LUNA_FOR_KIDS(r, k) if (is_visible(r) && elements[r].display_mode == DISPLAY_TABLE_ROW) {
+            LUNA_FOR_KIDS(r, k) if (box_shown(&elements[r]) && elements[r].display_mode == DISPLAY_TABLE_ROW) {
                 nrows++;
-                LUNA_FOR_KIDS(c, r) if (is_visible(c)) ncells++;
+                LUNA_FOR_KIDS(c, r) if (box_shown(&elements[c])) ncells++;
             }
         } else if (ke->display_mode == DISPLAY_TABLE_CAPTION && caption < 0) caption = k;
+        else if (g_luna_web_compat && ke->display_mode == DISPLAY_TABLE_CELL) { bare = 1; ncells++; }
     }
+    if (nrows) bare = 0;
+    nrows += bare;
     LUNA_SCRATCH(int, rows, nrows + 1);
     LUNA_SCRATCH(TblCell, cells, ncells + 1);
     LUNA_SCRATCH(float, rowh, nrows + 1);
@@ -15210,15 +16247,16 @@ static float table_run(int tidx, int mode, float W, float* out_h) {
     int busy[TBL_MAX_COLS + 1] = {0}, colspec[TBL_MAX_COLS + 1] = {0};
     int nr = 0, nc = 0, ncols = 0;
     LUNA_FOR_KIDS(k, tidx) {
-        if (!is_visible(k)) continue;
+        if (!box_shown(&elements[k])) continue;
         if (elements[k].display_mode == DISPLAY_TABLE_ROW) rows[nr++] = k;
         else if (elements[k].display_mode == DISPLAY_TABLE_GROUP)
-            LUNA_FOR_KIDS(r, k) if (is_visible(r) && elements[r].display_mode == DISPLAY_TABLE_ROW) rows[nr++] = r;
+            LUNA_FOR_KIDS(r, k) if (box_shown(&elements[r]) && elements[r].display_mode == DISPLAY_TABLE_ROW) rows[nr++] = r;
     }
+    if (bare) rows[nr++] = tidx;
     for (int r = 0; r < nr; r++) {
         int col = 0;
         LUNA_FOR_KIDS(c, rows[r]) {
-            if (!is_visible(c)) continue;
+            if (!box_shown(&elements[c]) || (bare && elements[c].display_mode != DISPLAY_TABLE_CELL)) continue;
             int cs = tbl_span(&elements[c], "colspan"), rs = tbl_span(&elements[c], "rowspan");
             if (rs > nr - r) rs = nr - r;
             while (col < TBL_MAX_COLS && busy[col] > 0) col++;
@@ -15316,7 +16354,7 @@ static float table_run(int tidx, int mode, float W, float* out_h) {
     for (int r = 0; r < nr; r++) {
         rowh[r] = 0.0f;
         const LunaElement* re = &elements[rows[r]];
-        if (re->has_css_height && !re->pct_h) rowh[r] = re->css_height;
+        if (!bare && re->has_css_height && !re->pct_h) rowh[r] = re->css_height;
     }
     for (int i = 0; i < nc; i++)
         if (cells[i].col >= 0 && cells[i].rs == 1 && cells[i].nat > rowh[cells[i].row]) rowh[cells[i].row] = cells[i].nat;
@@ -15349,7 +16387,7 @@ static float table_run(int tidx, int mode, float W, float* out_h) {
     }
     LUNA_FOR_KIDS(k, tidx) {
         LunaElement* ke = &elements[k];
-        if (!is_visible(k) || ke->display_mode != DISPLAY_TABLE_GROUP) continue;
+        if (!box_shown(&elements[k]) || ke->display_mode != DISPLAY_TABLE_GROUP) continue;
         float gy = 0.0f, gb = 0.0f;
         int first = 1;
         for (int r = 0; r < nr; r++) {
@@ -15361,6 +16399,7 @@ static float table_run(int tidx, int mode, float W, float* out_h) {
     }
     for (int r = 0; r < nr; r++) {
         LunaElement* re = &elements[rows[r]];
+        if (bare) break;
         int in_group = re->parent_idx != tidx;
         float gy = 0.0f;
         if (in_group) gy = elements[re->parent_idx].rel_y;
@@ -15377,6 +16416,7 @@ static float table_run(int tidx, int mode, float W, float* out_h) {
         float cx = sp;
         for (int j = 0; j < tc->col; j++) cx += colw[j] + sp;
         ch->h = hh; ch->rel_x = cx; ch->rel_y = 0.0f;
+        if (bare) { ch->rel_x += x0; ch->rel_y = rowy[0]; }
         const LunaElement* re = &elements[rows[tc->row]];
         int va = ch->tbl_valign ? ch->tbl_valign : re->tbl_valign;
         if (!va && re->parent_idx != tidx) va = elements[re->parent_idx].tbl_valign;
@@ -15394,38 +16434,39 @@ static void layout_table_container(int idx) {
     table_run(idx, 3, elements[idx].w, NULL);
 }
 
-static void layout_flex_containers(void) {
+/* Every box, parents first: a container settles the size and position of its
+ * children, so what is below it is laid out against final sizes. */
+static void layout_boxes(void) {
     for (int i = 0; i < elem_count; i++) {
         elements[i].flex_child = 0;
         elements[i].grid_child = 0;
         elements[i].flow_child = 0;
     }
-    /* Single top-down pass in document order (parent index < child index),
-       so a container's own width/height is finalized by its parent before its
-       children are sized. Dispatch each container by display mode; mixing flex
-       and block containers in one ordered pass ensures width propagates
-       parent -> child (e.g. content(block) -> tab_panel(flex) -> toolbar). */
+    LUNA_SCRATCH(unsigned char, shown, elem_count + 1);
     for (int i = 0; i < elem_count; i++) {
-        if (!is_visible(i)) continue;
-        if (elements[i].display_mode == DISPLAY_FLEX)
-            layout_flex_container(i);
-        else if (elements[i].display_mode == DISPLAY_GRID)
-            layout_grid_container(i);
-        else if (elements[i].display_mode == DISPLAY_TABLE)
-            layout_table_container(i);
-        else if ((elements[i].display_mode == DISPLAY_TABLE_ROW || elements[i].display_mode == DISPLAY_TABLE_GROUP) &&
-                 elements[i].parent_idx >= 0 && (elements[elements[i].parent_idx].display_mode == DISPLAY_TABLE ||
-                                                  elements[elements[i].parent_idx].display_mode == DISPLAY_TABLE_GROUP))
-            ;   /* positioned by its table */
-        else
-            layout_block_container(i);
+        LunaElement* e = &elements[i];
+        int par = e->parent_idx;
+        shown[i] = box_shown(e) && (par < 0 || (par < i ? shown[par] : (unsigned char)is_visible(par)));
+        if (!shown[i]) continue;
+        if (e->display_contents && par >= 0 && luna_first_kid(i) != -1) {
+            e->rel_x = e->rel_y = e->w = e->h = 0.0f;
+            continue;
+        }
+        int in_table = e->display_mode == DISPLAY_TABLE_ROW || e->display_mode == DISPLAY_TABLE_GROUP;
+        if (in_table) in_table = par >= 0 && (elements[par].display_mode == DISPLAY_TABLE || elements[par].display_mode == DISPLAY_TABLE_GROUP);
+        if (par < 0 || e->position_fixed || e->position_mode == POS_ABSOLUTE ||
+            (!in_table && !e->flex_child && !e->grid_child && !e->flow_child)) layout_free_box(i);
+        if (e->display_mode == DISPLAY_FLEX) layout_flex(i, 0);
+        else if (e->display_mode == DISPLAY_GRID) layout_grid(i, 0);
+        else if (e->display_mode == DISPLAY_TABLE && !table_is_plain(i)) layout_table_container(i);
+        else if (!in_table) layout_block_container(i);      /* rows are positioned by their table */
     }
 }
 
 /* Layout containers work in parent-local coordinates.  Resolve screen
  * coordinates once, after every flex/grid settling pass has finished.
  *
- * Doing this inside layout_flex_containers() updated only in-flow children and
+ * Doing this inside layout_boxes() updated only in-flow children and
  * did it once per settling pass.  Descendants of an absolute container then
  * retained coordinates based on the container's pre-settled position.  Paint
  * and clipping disagreed: elements existed and had correct local geometry but
@@ -15524,50 +16565,6 @@ static void apply_relative_offsets(void) {
     }
 }
 
-/* Absolute flex dialogs commonly use height:auto.  Their content size is only
- * known after the first flex pass; resolve it here and run one settling pass so
- * the footer stays inside the dialog instead of being clipped by overflow. */
-/* Absolute boxes are sized before flow and flex layout settle their
- * containing blocks; one whose block has since changed size is stale. */
-static int absolute_containing_blocks_changed(void) {
-    for (int i = 0; i < elem_count; i++) {
-        const LunaElement* e = &elements[i];
-        if (e->position_mode != POS_ABSOLUTE || e->position_fixed || e->parent_idx == -1 ||
-            !is_visible(i)) continue;
-        float ox, oy, w, h;
-        containing_block_rect(find_containing_block(i), &ox, &oy, &w, &h);
-        if (fabsf(w - e->abs_cb_w) > 0.5f || fabsf(h - e->abs_cb_h) > 0.5f) return 1;
-    }
-    return 0;
-}
-
-static int size_auto_positioned_containers(void) {
-    int changed = 0;
-    for (int i = 0; i < elem_count; i++) {
-        LunaElement* e = &elements[i];
-        if (!is_visible(i) || e->has_css_height || e->pct_h) continue;
-        if (e->position_mode != POS_ABSOLUTE && !e->position_fixed) continue;
-        if (e->has_top && e->has_bottom) continue; /* inset stretches these */
-        float h = aspect_height(e) >= 0.0f ? aspect_height(e) : flow_content_height(e);
-        if (e->has_min_height && h < e->css_min_height) h = e->css_min_height;
-        if (e->has_max_height) {
-            float basis = window_height;
-            if (!e->position_fixed && e->parent_idx >= 0) {
-                LunaElement* p = &elements[e->parent_idx];
-                basis = p->h - p->pad_t - p->pad_b - p->border_width * 2.0f;
-                if (basis < 0.0f) basis = 0.0f;
-            }
-            float max_h = resolved_max_height(e, basis);
-            if (h > max_h) h = max_h;
-        }
-        if (fabsf(e->h - h) > 0.5f) {
-            e->h = h;
-            changed = 1;
-        }
-    }
-    return changed;
-}
-
 static void apply_scroll_offsets(void);
 static void apply_scroll_metrics(void);
 static void apply_document_metrics(void);
@@ -15592,22 +16589,14 @@ void update_layout_pass(void) {
     if (!scroll_only) {
     for (int i = 0; i < elem_count; ++i) {
         inline_float_bounds(&elements[i], NULL, 0, 0.0f, 0.0f);
-        elements[i].flow_first_indent = 0.0f;
+        elements[i].flow_first_indent = 0.0f; elements[i].flow_wrapped = 0;
     }
     LUNA_AUX_ZERO(g_intrinsic_width_valid);
     LUNA_AUX_ZERO(g_min_content_width_valid);
-    update_layout();
-    layout_flex_containers();
-    /* Wrapping flex rows finalize their height after a definite width is known.
-     * A second pass lets column parents (Appearance panel) re-pack siblings
-     * against that height instead of leaving wallpaper/cursor sections overlapped. */
-    layout_flex_containers();
-    if (size_auto_positioned_containers() | absolute_containing_blocks_changed()) {
-        LUNA_AUX_ZERO(g_intrinsic_width_valid);
-        update_layout();
-        layout_flex_containers();
-        layout_flex_containers();
-    }
+    height_memo_begin();
+    resolve_percentage_heights();
+    layout_boxes();
+    g_height_gen = 0;
     }   /* !scroll_only */
     resolve_global_layout_positions();
     apply_relative_offsets();
@@ -17362,10 +18351,6 @@ static int cmp_render_order(const void* a, const void* b) {
     int ia = *(const int*)a, ib = *(const int*)b;
     int za = g_cached_eff_z[ia], zb = g_cached_eff_z[ib];
     if (za != zb) return (za > zb) - (za < zb);
-    /* Sticky headers/footers paint above scrolling siblings. */
-    int sa = elements[ia].position_sticky ? 1 : 0;
-    int sb = elements[ib].position_sticky ? 1 : 0;
-    if (sa != sb) return sa - sb;
     return ia - ib; // preserve DOM order for same effective z-index
 }
 
@@ -17376,14 +18361,16 @@ static void build_render_order() {
         int z = elements[i].z_index;
         if (p >= 0 && p < i) {
             /* Parents normally precede their children: take the parent's
-             * accumulated value (less the sticky bump it carries). */
-            z += g_cached_eff_z[p] - (elements[p].position_sticky ? 1 : 0);
+             * accumulated value.  That includes the bump of a sticky parent,
+             * or its own background would cover its children. */
+            z += g_cached_eff_z[p];
         } else {
             while (p != -1) {
-                z += elements[p].z_index;
+                z += elements[p].z_index + (elements[p].position_sticky ? 1 : 0);
                 p = elements[p].parent_idx;
             }
         }
+        /* Sticky headers/footers paint above scrolling siblings. */
         if (elements[i].position_sticky) z += 1;
         g_cached_eff_z[i] = z;
         render_order[i] = i;
@@ -17573,7 +18560,7 @@ static unsigned char* try_load_font_list(FontPathList* fpl, int (*score_fn)(cons
         if (sc > best_score) { best_score = sc; best = i; }
     }
     if (best >= 0 && best_score > 0) {
-        unsigned char* buf = read_file_bytes(fpl->paths[best], out_sz);
+        unsigned char* buf = font_file_bytes(fpl->paths[best], out_sz);
         if (buf) {
             fprintf(stderr, "[vespera] Font loaded: %s (score=%d)\n", fpl->paths[best], best_score);
             return buf;
@@ -17642,13 +18629,13 @@ static unsigned char* luna_pick_cjk_font(FontPathList* fpl, long* out_sz) {
                     }
                 }
                 long sz = 0;
-                unsigned char* buf = read_file_bytes(fpl->paths[best], &sz);
+                unsigned char* buf = font_file_bytes(fpl->paths[best], &sz);
                 if (!buf) continue;
                 if (sz > 64 && luna_font_blob_covers(buf, wants[want].cps, wants[want].n)) {
                     fprintf(stderr, "[luna-ui] CJK font loaded: %s\n", fpl->paths[best]);
                     if (out_sz) *out_sz = sz;
                     found = buf;
-                } else free(buf);
+                } else font_bytes_free(buf);
             }
         }
     }
@@ -17708,13 +18695,13 @@ static __attribute__((unused)) unsigned char* luna_pick_mono_font(FontPathList* 
             if (best < 0) break;
             tried[best] = 1;
             long sz = 0;
-            unsigned char* buf = read_file_bytes(fpl->paths[best], &sz);
+            unsigned char* buf = font_file_bytes(fpl->paths[best], &sz);
             if (!buf) continue;
             if (sz > 64 && luna_font_blob_is_mono(buf)) {
                 fprintf(stderr, "[luna-ui] mono font loaded: %s\n", fpl->paths[best]);
                 if (out_sz) *out_sz = sz;
                 found = buf;
-            } else free(buf);
+            } else font_bytes_free(buf);
         }
     }
     free(score); free(tried);
@@ -17736,7 +18723,7 @@ static unsigned char* luna_try_font_candidates(const char* const* paths,
                                                 const char* label) {
     for (size_t i = 0; i < count; ++i) {
         if (!paths[i] || !paths[i][0]) continue;
-        unsigned char* p = read_file_bytes(paths[i], out_size);
+        unsigned char* p = font_file_bytes(paths[i], out_size);
         if (p) {
             fprintf(stderr, "[luna-ui] %s loaded: %s\n", label, paths[i]);
             return p;
@@ -17859,7 +18846,7 @@ int luna_prepare_font_metrics(void) {
 
     if (!reg_buf) {
         const char* env_ui = getenv("LUNA_FONT_REGULAR");
-        if (env_ui && env_ui[0]) reg_buf = read_file_bytes(env_ui, &g_font_ttf_sz);
+        if (env_ui && env_ui[0]) reg_buf = font_file_bytes(env_ui, &g_font_ttf_sz);
     }
     if (!reg_buf) {
         static const char* const cands[] = {
@@ -17919,7 +18906,7 @@ int luna_prepare_font_metrics(void) {
 
     if (!g_cjk_font_ttf) {
         const char* env = getenv("LUNA_FONT_CJK");
-        if (env && env[0]) g_cjk_font_ttf = read_file_bytes(env, &cjk_sz);
+        if (env && env[0]) g_cjk_font_ttf = font_file_bytes(env, &cjk_sz);
     }
 #if defined(__APPLE__)
     if (!g_cjk_font_ttf) {
@@ -17946,7 +18933,7 @@ int luna_prepare_font_metrics(void) {
 
     if (!g_mono_font_ttf) {
         const char* env = getenv("LUNA_FONT_MONO");
-        if (env && env[0]) g_mono_font_ttf = read_file_bytes(env, &mono_sz);
+        if (env && env[0]) g_mono_font_ttf = font_file_bytes(env, &mono_sz);
     }
 #if defined(__APPLE__)
     if (!g_mono_font_ttf) {
@@ -19028,73 +20015,85 @@ static int cjk_break_at(const char* p, int take) {
     return cjk_wrappable_cp(prev) && cjk_wrappable_cp(next);
 }
 
-static int count_text_lines_uncached(FontAtlas* atlas, const char* text, float box_w,
-                                     float first_indent, float line_h, int max_lines,
-                                     int white_space, int text_overflow, int overflow_wrap) {
-    (void)line_h;
-    const char* p = text;
-    int line_no = 0;
-    while (*p && line_no < max_lines) {
-        while (*p == ' ' || *p == '\t') p++;
-        if (!*p) break;
-
-        /* One scan to the paragraph end; the old strlen of the whole rest of
-         * the string made N lines cost O(N x length). */
-        int hard_break = -1;
-        int para_scan = 0;
-        while (p[para_scan] && p[para_scan] != '\n' && p[para_scan] != '\r') para_scan++;
-        if (p[para_scan]) hard_break = para_scan;
-        int para_len = para_scan;
-        if (para_len <= 0) { p += 1; continue; }
-
-        const float line_width = line_no ? box_w : box_w - first_indent;
-        int take = para_len;
-        if (white_space == 1) {
-            take = fit_text_chars(atlas, p, para_len, line_width);
-            if (take < para_len && text_overflow == 1 && line_width > 0.0f) {
-                float ell_w = measure_text_width(atlas, "…");
-                int base = fit_text_chars(atlas, p, para_len, line_width - ell_w);
-                if (base < 0) base = 0;
-                take = base;
-            }
-        } else {
-            take = fit_text_chars(atlas, p, para_len, line_width);
-            if (take <= 0 && para_len > 0) take = 1;
-            if (take < para_len && !overflow_wrap && cjk_break_at(p, take)) {
-                /* between two CJK characters: the line ends here */
-            } else if (take < para_len && !overflow_wrap) {
-                int last_space = -1;
-                for (int i = 0; i < take; i++)
-                    if (p[i] == ' ' || p[i] == '\t') last_space = i;
+/* The next line of a text: where it starts, the bytes on it, and where the
+ * following one begins.  Returns 0 at the end.  Counting and painting share it. */
+typedef struct { const char* start; int take, more, newline; const char* next; } TextBreak;
+static int text_break(FontAtlas* atlas, const char* p, float width, int ws, int text_overflow, int overflow_wrap, TextBreak* o) {
+    const int keep = ws == 2 || ws == 3;                 /* spaces are kept */
+    const int newlines = ws >= 2 || !g_luna_web_compat;  /* a line feed ends the line */
+    int len = 0;
+    for (;;) {
+        if (!keep) while (*p == ' ' || *p == '\t' || (!newlines && (*p == '\n' || *p == '\r'))) p++;
+        if (!*p) return 0;
+        if (newlines) for (len = 0; p[len] && p[len] != '\n' && p[len] != '\r'; len++) {}
+        else len = (int)strlen(p);
+        if (len || ws >= 2) break;
+        p++;
+    }
+#define LUNA_TEXT_SPACE(c) ((c) == ' ' || (c) == '\t' || (c) == '\n' || (c) == '\r')
+    const int hard = p[len] != '\0';
+    int take = len;
+    if (ws == 1) {
+        take = fit_text_chars(atlas, p, len, width);
+        if (take < len && text_overflow == 1 && width > 0.0f) {
+            take = fit_text_chars(atlas, p, len, width - measure_text_width(atlas, "\xE2\x80\xA6"));
+            if (take < 0) take = 0;
+        }
+    } else if (ws != 2 && len) {
+        take = fit_text_chars(atlas, p, len, width);
+        if (take <= 0) take = 1;
+        if (take < len && !overflow_wrap && cjk_break_at(p, take)) {
+            /* between two CJK characters: the line ends here */
+        } else if (take < len) {
+            int last_space = -1;
+            if (LUNA_TEXT_SPACE(p[take])) last_space = take;       /* the word just fits */
+            else for (int i = 0; i < take; i++) if (LUNA_TEXT_SPACE(p[i])) last_space = i;
+            if (!overflow_wrap) {
                 if (last_space > 0) take = last_space;
                 else {
-                    /* overflow-wrap:normal never splits an unbreakable word.
-                     * Paint it overflowing this line, then resume at the next
-                     * whitespace if more words follow. */
-                    take = para_len;
-                    for (int i = 0; i < para_len; i++)
-                        if (p[i] == ' ' || p[i] == '\t') { take = i; break; }
+                    /* overflow-wrap:normal never splits an unbreakable word: it
+                     * overflows this line, the next words follow on the next. */
+                    take = len;
+                    for (int i = 0; i < len; i++) if (LUNA_TEXT_SPACE(p[i])) { take = i; break; }
+                    if (!take) take = 1;
                 }
-            } else if (take < para_len) {
-                int last_space = -1;
-                for (int i = 0; i < take; i++)
-                    if (p[i] == ' ' || p[i] == '\t') last_space = i;
-                if (last_space > 0 && measure_text_range(atlas, p, take) > line_width * 0.65f)
-                    take = last_space;
-            }
+            } else if (last_space > 0 && (g_luna_web_compat || measure_text_range(atlas, p, take) > width * 0.65f))
+                take = last_space;
         }
+    }
+    o->start = p;
+    o->take = take;
+    o->more = take < len || (hard && p[len + 1]);
+    p += take;
+    if (ws != 2) {
+        if (keep) { while (take < len && *p == ' ') p++; }
+        else while (*p == ' ' || *p == '\t' || (!newlines && (*p == '\n' || *p == '\r'))) p++;
+    }
+    o->newline = 0;
+    if (hard && p >= o->start + len) {
+        if (ws >= 2) { if (*p == '\r' && p[1] == '\n') p++; o->newline = 1; }
+        p++;
+    }
+    o->next = p;
+    return 1;
+}
 
-        int is_last_visible_line = (line_no == max_lines - 1);
-        int has_more = (take < para_len) || (hard_break >= 0 && p[hard_break + 1]);
-        if (white_space == 1 || is_last_visible_line) {
-            line_no++;
-            break;
-        }
-        (void)has_more;
+static int count_text_lines_uncached(FontAtlas* atlas, const char* text, float box_w,
+                                     float first_indent, float line_h, int max_lines,
+                                     int white_space, int text_overflow, int overflow_wrap, float* end_x) {
+    (void)line_h;
+    TextBreak b;
+    int line_no = 0;
+    float indent = first_indent;
+    *end_x = first_indent;
+    memset(&b, 0, sizeof b);
+    for (const char* p = text; line_no < max_lines; p = b.next) {
+        if (!*p && b.newline) { *end_x = 0.0f; return line_no + 1; }
+        if (!text_break(atlas, p, box_w - indent, white_space, text_overflow, overflow_wrap, &b)) break;
         line_no++;
-        p += take;
-        while (*p == ' ' || *p == '\t') p++;
-        if (hard_break >= 0 && take >= hard_break) p++;
+        if (g_luna_web_compat && !*b.next) *end_x = indent + measure_text_range(atlas, b.start, b.take);
+        if (white_space == 1) break;
+        indent = 0.0f;
     }
     return line_no;
 }
@@ -19104,15 +20103,15 @@ static int count_text_lines_uncached(FontAtlas* atlas, const char* text, float b
  * direct-mapped cache removes the repeated wrap/measure work for static text.
  * Everything that changes a measurement is folded into the key; the font set
  * signature covers a font arriving after the first measurement. */
-typedef struct { unsigned long long key; int lines; } LineCountMemo;
-static LineCountMemo g_line_memo[512];
+typedef struct { unsigned long long key; int lines; float end; } LineCountMemo;
+static LineCountMemo g_line_memo[4096];
 static unsigned long long lc_mix(unsigned long long h, unsigned long long v) {
     h ^= v; h *= 1099511628211ull; h ^= h >> 29; return h;
 }
 static unsigned lc_fbits(float f) { unsigned u; memcpy(&u, &f, sizeof u); return u; }
 static int count_text_lines(FontAtlas* atlas, const char* text, float box_w,
                             float first_indent, float line_h, int max_lines,
-                            int white_space, int text_overflow, int overflow_wrap) {
+                            int white_space, int text_overflow, int overflow_wrap, float* end_x) {
     unsigned long long h = 1469598103934665603ull;
     for (const unsigned char* q = (const unsigned char*)text; *q; q++)
         h = (h ^ *q) * 1099511628211ull;
@@ -19138,11 +20137,13 @@ static int count_text_lines(FontAtlas* atlas, const char* text, float box_w,
                   (unsigned long long)(g_skin_font_info_ok & 1) << 51);
     h = lc_mix(h, g_line_memo_epoch);
     if (!h) h = 1;
-    LineCountMemo* m = &g_line_memo[h & 511u];
-    if (m->key == h) return m->lines;
+    LineCountMemo* m = &g_line_memo[h & 4095u];
+    if (m->key == h) { if (end_x) *end_x = m->end; return m->lines; }
+    float end = 0.0f;
     int n = count_text_lines_uncached(atlas, text, box_w, first_indent, line_h, max_lines,
-                                      white_space, text_overflow, overflow_wrap);
-    m->key = h; m->lines = n;
+                                      white_space, text_overflow, overflow_wrap, &end);
+    m->key = h; m->lines = n; m->end = end;
+    if (end_x) *end_x = end;
     return n;
 }
 
@@ -19252,7 +20253,7 @@ void render_text_fx(const char* text, float x, float y, float box_w, float box_h
     int line_count = count_text_lines(atlas, text, box_w, first_indent, line_h, max_lines,
                                       white_space,
                                       (text_overflow || (fx && fx->line_clamp > 0)),
-                                      overflow_wrap);
+                                      overflow_wrap, NULL);
     if (line_count < 1) line_count = 1;
     float used_h = (float)line_count * line_h;
     float y_off = 0.0f;
@@ -19265,56 +20266,15 @@ void render_text_fx(const char* text, float x, float y, float box_w, float box_h
 
     const char* p = text;
     int line_no = 0;
-    while (*p && line_no < max_lines) {
-        while (*p == ' ' || *p == '\t') p++;
-        if (!*p) break;
-
-        /* One scan to the paragraph end; the old strlen of the whole rest of
-         * the string made N lines cost O(N x length). */
-        int hard_break = -1;
-        int para_scan = 0;
-        while (p[para_scan] && p[para_scan] != '\n' && p[para_scan] != '\r') para_scan++;
-        if (p[para_scan]) hard_break = para_scan;
-        int para_len = para_scan;
-        if (para_len <= 0) { p += 1; continue; }
-
+    TextBreak brk;
+    for (; line_no < max_lines; p = brk.next) {
         float indent = line_no ? 0.0f : first_indent;
         float line_width = box_w - indent;
-        int take = para_len;
-        if (white_space == 1) {
-            take = fit_text_chars(atlas, p, para_len, line_width);
-            if (take < para_len && text_overflow == 1 && line_width > 0.0f) {
-                float ell_w = measure_text_width(atlas, "...");
-                int base = fit_text_chars(atlas, p, para_len, line_width - ell_w);
-                if (base < 0) base = 0;
-                take = base;
-            }
-        } else {
-            take = fit_text_chars(atlas, p, para_len, line_width);
-            if (take <= 0 && para_len > 0) take = 1;
-            if (take < para_len && !overflow_wrap && cjk_break_at(p, take)) {
-                /* between two CJK characters: the line ends here */
-            } else if (take < para_len && !overflow_wrap) {
-                int last_space = -1;
-                for (int i = 0; i < take; i++)
-                    if (p[i] == ' ' || p[i] == '\t') last_space = i;
-                if (last_space > 0) take = last_space;
-                else {
-                    take = para_len;
-                    for (int i = 0; i < para_len; i++)
-                        if (p[i] == ' ' || p[i] == '\t') { take = i; break; }
-                }
-            } else if (take < para_len) {
-                int last_space = -1;
-                for (int i = 0; i < take; i++)
-                    if (p[i] == ' ' || p[i] == '\t') last_space = i;
-                if (last_space > 0 && measure_text_range(atlas, p, take) > line_width * 0.65f)
-                    take = last_space;
-            }
-        }
+        if (!text_break(atlas, p, line_width, white_space, text_overflow, overflow_wrap, &brk)) break;
+        p = brk.start;
+        const int take = brk.take, has_more = brk.more;
 
         int is_last_visible_line = (line_no == max_lines - 1);
-        int has_more = (take < para_len) || (hard_break >= 0 && p[hard_break + 1]);
         char line[LUNA_UI_TEXT_CAP];
         int n = take;
         if (n > (int)sizeof(line) - 8) n = (int)sizeof(line) - 8;
@@ -19429,9 +20389,6 @@ void render_text_fx(const char* text, float x, float y, float box_w, float box_h
 
         line_no++;
         if (white_space == 1 || is_last_visible_line) break;
-        p += take;
-        while (*p == ' ' || *p == '\t') p++;
-        if (hard_break >= 0 && take >= hard_break) p++;
     }
     g_text_letter_spacing = 0.0f;
     text_metrics_end();
@@ -19617,6 +20574,10 @@ static int hit_test_at(double xpos, double ypos) {
             if (xpos < bx + e->flow_first_indent * scale &&
                 ypos < by + css_used_line_height(e) * scale) continue;
         }
+        if (e->flow_wrapped) {                    /* past the end of its last line */
+            float scale = bw / e->w;
+            if (xpos > bx + e->flow_end_x * scale && ypos > by + bh - e->flow_last_h * scale) continue;
+        }
         if (!is_rendered(i) || element_is_inert(i)) continue;
         return i;
     }
@@ -19638,12 +20599,12 @@ static int hover_affects_descendants(LunaElement* e) {
     if (!g_luna_web_compat) return 1;
     if (!g_rule_index_ready) rebuild_rule_index();
     for (int i = 0; i < g_hover_rule_n; ++i) {
-        StyleRule* rule = &css_rules[g_hover_rules[i]];
+        LunaRule* rule = &css_rules[g_hover_rules[i]];
         /* A matching target can change inherited values such as color. */
         if (rule->is_hover && simple_selector_matches(&rule->target, e)) return 1;
         for (int a = 0; a < rule->ancestor_count; ++a) {
             SimpleSelector* ancestor = &rule->ancestors[a];
-            if (ancestor->is_hover && simple_selector_matches(ancestor, e)) return 1;
+            if (selector_reads_hover(ancestor) && (!ancestor->is_hover || simple_selector_matches(ancestor, e))) return 1;
         }
     }
     return 0;
@@ -21957,6 +22918,7 @@ void luna_reset_css(void) {
     g_keyframe_count = 0;
     g_css_from_document = 0;
     g_rule_index_ready = 0;
+    css_layers_reset();
     memset(g_selector_attrs, 0, sizeof g_selector_attrs);
     g_has_invalidation_count = g_has_invalidation_overflow = 0;
     g_has_structural_selectors = 0;
@@ -22021,6 +22983,7 @@ void luna_reset_document(void) {
         css_vars_reset(&elements[i]);
     }
     elem_count = 0;
+    html_element_set(NULL);
     g_dom_uid_seq = 0;
     g_dom_uid_dirty = 1;
     /* Keyed by element index: a scrollbar slot or an "already active" flag
@@ -22204,9 +23167,27 @@ static int dom_apply_order(const int* order) {
     int (*slots)[4] = (int (*)[4])calloc((size_t)n, sizeof(int[4]));
     if (!remap || !moved || !slots) { free(remap); free(moved); free(slots); return 0; }
     for (int k = 0; k < n; k++) remap[k] = k;
-    for (int k = lo; k <= hi; k++) { remap[order[k]] = k; moved[k - lo] = elements[order[k]]; }
+    for (int k = lo; k <= hi; k++) remap[order[k]] = k;
     dom_uid_stale_from(lo);
-    memcpy(elements + lo, moved, sizeof(LunaElement) * (size_t)(hi - lo + 1));
+    /* usually two neighbouring runs change places: [lo, m) and [m, hi] */
+    const int m = order[lo];
+    int swap = m > lo;
+    for (int k = lo; k <= hi && swap; k++) swap = order[k] == (k <= lo + hi - m ? m + k - lo : k - (hi - m + 1));
+    if (swap) {
+        const int a = m - lo, b = hi - m + 1;
+        if (b <= a) {
+            memcpy(moved, elements + m, sizeof(LunaElement) * (size_t)b);
+            memmove(elements + lo + b, elements + lo, sizeof(LunaElement) * (size_t)a);
+            memcpy(elements + lo, moved, sizeof(LunaElement) * (size_t)b);
+        } else {
+            memcpy(moved, elements + lo, sizeof(LunaElement) * (size_t)a);
+            memmove(elements + lo, elements + m, sizeof(LunaElement) * (size_t)b);
+            memcpy(elements + lo + b, moved, sizeof(LunaElement) * (size_t)a);
+        }
+    } else {
+        for (int k = lo; k <= hi; k++) moved[k - lo] = elements[order[k]];
+        memcpy(elements + lo, moved, sizeof(LunaElement) * (size_t)(hi - lo + 1));
+    }
     free(moved);
 #define DOM_RM(v) (((v) >= 0 && (v) < n) ? remap[(v)] : (v))
     for (int k = 0; k < n; k++) {
@@ -22287,6 +23268,133 @@ static void dom_restyle_subtree(int idx) { dom_restyle_changed(idx, 1, g_restyle
 
 void luna_dom_restyle(int idx) { dom_restyle_subtree(idx); }
 
+int luna_media_matches(const char* query) { return css_media_matches(query); }
+
+static const char* computed_display(const LunaElement* e) {
+    if (e->display_none) return "none";
+    const char* v = e->display_kw ? g_display_names[e->display_kw] : NULL;
+    if (!v) {
+        const char* t = e->type;
+        switch (e->display_mode) {
+        case DISPLAY_FLEX: v = e->inline_level ? "inline-flex" : "flex"; break;
+        case DISPLAY_GRID: v = e->inline_level ? "inline-grid" : "grid"; break;
+        case DISPLAY_TABLE: v = "table"; break;
+        case DISPLAY_TABLE_ROW: v = "table-row"; break;
+        case DISPLAY_TABLE_CELL: v = "table-cell"; break;
+        case DISPLAY_TABLE_CAPTION: v = "table-caption"; break;
+        case DISPLAY_TABLE_GROUP: v = !strcmp(t, "thead") ? "table-header-group" : !strcmp(t, "tfoot") ? "table-footer-group" : "table-row-group"; break;
+        default:
+            v = !strcmp(t, "li") || !strcmp(t, "summary") ? "list-item" : box_is_control(e) ? "inline-block" :
+                e->inline_level == 2 && strcmp(t, "img") && strcmp(t, "svg") && strcmp(t, "video") && strcmp(t, "canvas") && strcmp(t, "iframe") ? "inline-block" :
+                e->inline_level ? "inline" : "block";
+        }
+    }
+    int p = e->parent_idx;
+    while (p >= 0 && elements[p].display_contents) p = elements[p].parent_idx;
+    if (p < 0 || !(e->css_float || e->position_fixed || e->position_mode == POS_ABSOLUTE ||
+                   elements[p].display_mode == DISPLAY_FLEX || elements[p].display_mode == DISPLAY_GRID)) return v;
+    /* blockified */
+    if (!strcmp(v, "inline") || !strcmp(v, "inline-block")) return "block";
+    return strncmp(v, "inline-", 7) ? v : v + 7;
+}
+
+static void computed_color(char* out, size_t cap, float r, float g, float b, float a) {
+    int R = (int)(r * 255.0f + 0.5f), G = (int)(g * 255.0f + 0.5f), B = (int)(b * 255.0f + 0.5f);
+    if (a >= 0.999f) snprintf(out, cap, "rgb(%d, %d, %d)", R, G, B);
+    else snprintf(out, cap, "rgba(%d, %d, %d, %g)", R, G, B, floor(a * 1000.0 + 0.5) / 1000.0);
+}
+
+int luna_computed_style(int idx, const char* name, char* out, size_t cap) {
+    if (idx < 0 || idx >= elem_count || !name || !out || !cap) return 0;
+    const LunaElement* e = &elements[idx];
+    static const char* const overflow[] = { "visible", "hidden", "auto", "scroll" };
+    const char* v = NULL;
+    float px = 0.0f;
+    if (!strcmp(name, "display")) v = computed_display(e);
+    else if (!strcmp(name, "position"))
+        v = e->position_fixed ? "fixed" : e->position_sticky ? "sticky" : e->position_mode == POS_ABSOLUTE ? "absolute" :
+            e->position_mode == POS_RELATIVE ? "relative" : "static";
+    else if (!strcmp(name, "float")) v = e->css_float == 1 ? "left" : e->css_float == 2 ? "right" : "none";
+    else if (!strcmp(name, "overflow") || !strcmp(name, "overflow-x") || !strcmp(name, "overflow-y")) {
+        int m = name[8] && name[9] == 'y' ? e->overflow_y : e->overflow_x;
+        v = m == OVERFLOW_HIDDEN ? overflow[1] : m == OVERFLOW_AUTO ? overflow[2] : m == OVERFLOW_SCROLL ? overflow[3] : overflow[0];
+    }
+    else if (!strcmp(name, "opacity")) { snprintf(out, cap, "%g", (double)e->opacity); return 1; }
+    else if (!strcmp(name, "z-index")) {
+        if (!e->z_index) v = "auto"; else { snprintf(out, cap, "%d", (int)e->z_index); return 1; }
+    }
+    else if (!strcmp(name, "font-weight")) v = e->font_bold ? "700" : "400";
+    else if (!strcmp(name, "font-style")) v = e->font_italic ? "italic" : "normal";
+    else if (!strcmp(name, "text-align")) v = e->text_align == 1 ? "center" : e->text_align == 2 ? "right" : "start";
+    else if (!strcmp(name, "white-space")) { static const char* const ws[] = { "normal", "nowrap", "pre", "pre-wrap", "pre-line" }; v = ws[e->white_space & 7]; }
+    else if (!strcmp(name, "box-sizing")) v = e->box_sizing == BOX_CONTENT ? "content-box" : "border-box";
+    else if (!strcmp(name, "flex-direction")) v = e->flex_direction == FLEX_DIR_ROW ? (e->flex_reverse ? "row-reverse" : "row") : e->flex_reverse ? "column-reverse" : "column";
+    else if (!strcmp(name, "flex-wrap")) v = e->flex_wrap == FLEX_WRAP_WRAP ? "wrap" : "nowrap";
+    else if (!strcmp(name, "pointer-events")) v = e->pointer_events_none ? "none" : "auto";
+    else if (!strcmp(name, "direction")) v = "ltr";
+    else if (!strcmp(name, "color")) { computed_color(out, cap, e->t_r, e->t_g, e->t_b, e->t_a); return 1; }
+    else if (!strcmp(name, "background-color")) { computed_color(out, cap, e->r, e->g, e->b, e->a); return 1; }
+    else {
+        if (!strcmp(name, "font-size")) px = e->font_size;
+        else if (!strcmp(name, "line-height")) px = css_used_line_height(e);
+        else if (!strcmp(name, "margin-top")) px = e->margin_top;
+        else if (!strcmp(name, "margin-right")) px = e->margin_right;
+        else if (!strcmp(name, "margin-bottom")) px = e->margin_bottom;
+        else if (!strcmp(name, "margin-left")) px = e->margin_left;
+        else if (!strcmp(name, "padding-top")) px = e->pad_t - e->tbl_pad_t0 - e->bside_in[0];
+        else if (!strcmp(name, "padding-right")) px = e->pad_r - e->bside_in[1];
+        else if (!strcmp(name, "padding-bottom")) px = e->pad_b - e->tbl_pad_b0 - e->bside_in[2];
+        else if (!strcmp(name, "padding-left")) px = e->pad_l - e->bside_in[3];
+        else if (!strcmp(name, "border-top-width")) px = fmaxf(e->border_width, e->has_border_top ? e->border_top_w : 0.0f);
+        else if (!strcmp(name, "border-right-width")) px = fmaxf(e->border_width, e->has_border_right ? e->border_right_w : 0.0f);
+        else if (!strcmp(name, "border-bottom-width")) px = fmaxf(e->border_width, e->has_border_bottom ? e->border_bottom_w : 0.0f);
+        else if (!strcmp(name, "border-left-width")) px = fmaxf(e->border_width, e->has_border_left ? e->border_left_w : 0.0f);
+        else if (!strcmp(name, "column-gap")) px = e->grid_col_gap;
+        else if (!strcmp(name, "row-gap")) px = e->grid_row_gap;
+        else return 0;
+        snprintf(out, cap, "%gpx", floor(px * 1000.0 + 0.5) / 1000.0);
+        return 1;
+    }
+    snprintf(out, cap, "%s", v);
+    return 1;
+}
+
+static void html_element_set(const char* attrs) {
+    char* kept = attrs && *attrs ? luna_strdup_local(attrs) : NULL;
+    free(g_html.dom_attrs);
+    memset(&g_html, 0, sizeof g_html);
+    g_html.parent_idx = -1;
+    g_html.id_idx = -1;
+    snprintf(g_html.type, sizeof g_html.type, "html");
+    g_html.dom_attrs = kept;
+    if (!kept) return;
+    /* html_attr_get() skips a leading tag name: dom_attrs starts with a space */
+    if (html_attr_get(kept, "class", g_html.class_name, sizeof g_html.class_name) != 1) g_html.class_name[0] = '\0';
+    if (html_attr_get(kept, "id", g_html.id, sizeof g_html.id) != 1) g_html.id[0] = '\0';
+    element_class_updated(&g_html);
+    element_attrs_updated(&g_html);
+}
+
+void luna_set_html_attrs(const char* attrs) {
+    const char* old = g_html.dom_attrs ? g_html.dom_attrs : "";
+    size_t n = attrs ? strlen(attrs) : 0;
+    char* text = (char*)malloc(n + 2);
+    if (!text) return;
+    text[0] = ' ';                       /* as dom_attrs: what follows the tag name */
+    memcpy(text + 1, attrs ? attrs : "", n);
+    text[n + 1] = '\0';
+    if (strcmp(old, n ? text : "")) {
+        html_element_set(n ? text : NULL);
+        if (elem_count > 0) {
+            if (!g_restyle_pending) g_restyle_pending = 1;
+            g_pseudo_pending = 1;
+            g_probe_prepared = 0;
+            if (!g_restyle_deferred) luna_dom_flush_restyle();
+        }
+    }
+    free(text);
+}
+
 void luna_dom_defer_restyle(int enabled) {
     if (!enabled) luna_dom_flush_restyle();
     g_restyle_deferred = enabled != 0;
@@ -22339,7 +23447,9 @@ static const unsigned char* dom_restyle_marked(void) {
     return in;
 }
 
+static void dom_svg_sync(void);
 void luna_dom_flush_restyle(void) {
+    dom_svg_sync();
     if (!g_restyle_pending && !g_pseudo_pending && !g_restyle_marks) return;
     int full = g_restyle_pending, marked = g_restyle_marks, pseudo = g_pseudo_pending;
     g_restyle_pending = 0; g_pseudo_pending = 0; g_restyle_marks = 0;
@@ -22428,6 +23538,85 @@ int luna_dom_children(int idx, int* out, int cap) {
     return n;
 }
 
+/* An <svg> is drawn from its markup, so one that a script builds or changes
+ * needs new markup before the next restyle. */
+static int g_svg_dirty;
+typedef struct { char* p; size_t n, cap; } SvgText;
+static void svg_put(SvgText* b, const char* s, size_t n) {
+    if (b->n + n + 1 > b->cap) {
+        size_t cap = b->cap ? b->cap : 512;
+        while (cap < b->n + n + 1) cap *= 2;
+        char* g = (char*)realloc(b->p, cap);
+        if (!g) return;
+        b->p = g; b->cap = cap;
+    }
+    memcpy(b->p + b->n, s, n);
+    b->n += n;
+    b->p[b->n] = '\0';
+}
+
+/* The DOM keeps names in lower case; SVG's are not. */
+static void svg_put_names(SvgText* b, const char* s) {
+    static const char* const names[] = { "viewBox", "preserveAspectRatio", "gradientUnits", "gradientTransform", "patternUnits",
+        "patternContentUnits", "patternTransform", "clipPathUnits", "maskUnits", "maskContentUnits", "pathLength", "spreadMethod",
+        "linearGradient", "radialGradient", "clipPath", "stdDeviation", NULL };
+    char quote = 0;
+    while (*s) {
+        if (quote) { if (*s == quote) quote = 0; }
+        else if (*s == '"' || *s == '\'') quote = *s;
+        else if (isalpha((unsigned char)*s)) {
+            size_t n = 0;
+            while (isalpha((unsigned char)s[n]) || s[n] == '-' || s[n] == ':') n++;
+            const char* name = s;
+            for (int i = 0; names[i]; i++) if (strlen(names[i]) == n && !luna_strncasecmp(names[i], s, n)) name = names[i];
+            svg_put(b, name, n);
+            s += n;
+            continue;
+        }
+        svg_put(b, s++, 1);
+    }
+}
+
+static void svg_markup(int idx, SvgText* b, int depth) {
+    const LunaElement* e = &elements[idx];
+    if (e->luna_internal || e->anon_text || depth > 32) return;
+    svg_put(b, "<", 1);
+    svg_put_names(b, e->type);
+    if (e->dom_attrs && e->dom_attrs[0]) {
+        if (!isspace((unsigned char)e->dom_attrs[0])) svg_put(b, " ", 1);
+        svg_put_names(b, e->dom_attrs);
+    }
+    svg_put(b, ">", 1);
+    for (int j = idx + 1; j < elem_count && elements[j].parent_idx >= idx; j++)
+        if (elements[j].parent_idx == idx) svg_markup(j, b, depth + 1);
+    svg_put(b, "</", 2);
+    svg_put_names(b, e->type);
+    svg_put(b, ">", 1);
+}
+
+static void dom_svg_touched(int idx) {
+    if (!g_luna_web_compat) return;
+    int svg = -1;
+    for (int i = idx; i >= 0 && i < elem_count; i = elements[i].parent_idx) if (!strcmp(elements[i].type, "svg")) svg = i;
+    if (svg < 0 || elements[svg].svg_dirty) return;
+    elements[svg].svg_dirty = 1;
+    g_svg_dirty = 1;
+    dom_mark_restyle(svg, 1);
+}
+
+static void dom_svg_sync(void) {
+    if (!g_svg_dirty) return;
+    g_svg_dirty = 0;
+    for (int i = 0; i < elem_count; i++) {
+        if (!elements[i].svg_dirty) continue;
+        elements[i].svg_dirty = 0;
+        SvgText b = { NULL, 0, 0 };
+        svg_markup(i, &b, 0);
+        if (b.p) elements[i].svg_src = luna_svg_intern(b.p, b.n);
+        free(b.p);
+    }
+}
+
 int luna_dom_insert(int parent, int child, int before) {
     if (!dom_valid(child) || (parent != -1 && !dom_valid(parent))) return -1;
     if (parent == child || (parent != -1 && dom_is_ancestor(child, parent))) return -1;
@@ -22440,21 +23629,28 @@ int luna_dom_insert(int parent, int child, int before) {
     int* order = (int*)malloc(sizeof(int) * (size_t)n);
     if (!in_set || !order) { free(in_set); free(order); return -1; }
     in_set[child] = 1;
-    for (int i = 0; i < n; i++) if (dom_is_ancestor(child, i)) in_set[i] = 1;
+    for (int i = 0; i < n; i++) {
+        const int p = elements[i].parent_idx;
+        if (p >= 0 && (p < i ? in_set[p] & 1 : dom_is_ancestor(child, i))) in_set[i] |= 1;
+    }
     /* Destination: before `before`, or after the last element of parent's
        subtree (the document's end for a root). */
     int dest = n;
     if (before != -1) dest = before;
     else if (parent != -1) {
         dest = parent + 1;
-        for (int i = parent + 1; i < n; i++)
-            if (!in_set[i] && dom_is_ancestor(parent, i)) dest = i + 1;
+        in_set[parent] |= 2;                        /* bit 1: below the parent */
+        for (int i = 0; i < n; i++) {
+            const int p = elements[i].parent_idx;
+            if (p >= 0 && (p < i ? in_set[p] & 2 : dom_is_ancestor(parent, i))) in_set[i] |= 2;
+            if (i > parent && in_set[i] == 2) dest = i + 1;
+        }
     }
     int k = 0;
     for (int i = 0; i <= n; i++) {
         if (i == dest)
-            for (int j = 0; j < n; j++) if (in_set[j]) order[k++] = j;
-        if (i < n && !in_set[i]) order[k++] = i;
+            for (int j = 0; j < n; j++) if (in_set[j] & 1) order[k++] = j;
+        if (i < n && !(in_set[i] & 1)) order[k++] = i;
     }
     int new_child = -1;
     elements[child].parent_idx = parent;
@@ -22465,6 +23661,7 @@ int luna_dom_insert(int parent, int child, int before) {
     free(order);
     if (new_child < 0) return -1;
     dom_restyle_subtree(new_child);
+    if (parent >= 0) dom_svg_touched(elements[new_child].parent_idx);
     if (luna_dom_is_connected(new_child)) LUNA_LAYOUT_DIRTY();
     return new_child;
 }
@@ -22475,6 +23672,7 @@ int luna_dom_remove(int idx) {
                                           dom_is_ancestor(idx, g_focused_element_idx)))
         g_focused_element_idx = -1;
     int old_parent = elements[idx].parent_idx;
+    if (old_parent >= 0) dom_svg_touched(old_parent);
     if (luna_dom_is_connected(idx)) LUNA_LAYOUT_DIRTY();
     elements[idx].parent_idx = -1;
     elements[idx].dom_detached = 1;
@@ -22736,6 +23934,7 @@ static int dom_attr_write(int idx, const char* name, const char* value) {
     out[w] = '\0';
     free(elements[idx].dom_attrs);
     elements[idx].dom_attrs = out;
+    element_attrs_updated(&elements[idx]);
     return 0;
 }
 
@@ -22793,7 +23992,7 @@ static int dom_attr_affects_has(int idx, const char* name) {
     for (int i = 0; i < g_has_invalidation_count; i++) {
         const HasSelT* operand = &g_has_invalidation[i];
         if (((is_class && operand->ncls) || (is_id && operand->id[0]) ||
-             (operand->has_attr && !luna_strcasecmp(name, operand->aname))) &&
+             (operand->has_attr && !luna_strcasecmp(name, operand->aname)) || operand->any_attr) &&
             has_compound_matches(&elements[idx], operand))
             return 1;
     }
@@ -22821,6 +24020,7 @@ int luna_dom_set_attr(int idx, const char* name, const char* value) {
     if (dom_attr_write(idx, name, value) != 0) return -1;
     dom_attr_apply(idx, name, value);
     dom_restyle_attribute(idx, name, matched_before);
+    dom_svg_touched(idx);
     return 0;
 }
 
@@ -22831,6 +24031,7 @@ int luna_dom_remove_attr(int idx, const char* name) {
     if (dom_attr_write(idx, name, NULL) != 0) return -1;
     dom_attr_apply(idx, name, NULL);
     dom_restyle_attribute(idx, name, matched_before);
+    dom_svg_touched(idx);
     return 0;
 }
 void luna_parse_css(const char* c) {
@@ -22850,6 +24051,12 @@ void luna_parse_css(const char* c) {
         LUNA_AUX_ZERO(g_intrinsic_width_valid);
         LUNA_LAYOUT_DIRTY(); g_render_order_dirty = 1;
     }
+}
+void luna_parse_ua_css(const char* css) {
+    int saved = g_css_layer_cur;
+    g_css_layer_cur = CSS_LAYER_UA;
+    luna_parse_css(css);
+    g_css_layer_cur = saved;
 }
 void luna_css_set_variables(const LunaCssVariable* variables, int count) {
     if (!variables || count <= 0) return;
@@ -23587,10 +24794,12 @@ void luna_render(int fbw, int fbh) {
         int canvas_body = g_render_root < 0 && e->parent_idx == -1 &&
                           strcmp(e->type, "body") == 0;
         if (canvas_body) {
-            dx = g_render_off_x;
-            dy = g_render_off_y;
-            dw = LUNA_RRES_X;
-            dh = LUNA_RRES_Y;
+            /* One pixel beyond the window: the smoothed edge of the box would
+             * otherwise show as a grey line around the page. */
+            dx = g_render_off_x - 1.0f;
+            dy = g_render_off_y - 1.0f;
+            dw = LUNA_RRES_X + 2.0f;
+            dh = LUNA_RRES_Y + 2.0f;
         }
         if (dw <= 0.0f || dh <= 0.0f) {
             if (!g_paint_clip_on || (g_draw_rec[i].drawn &&
@@ -24295,6 +25504,7 @@ void luna_shutdown(void) {
     LUNA_AUX_FREE(g_scroll_tick_idx); LUNA_AUX_FREE(g_scroll_container_idx); LUNA_AUX_FREE(g_css_anim_idx);
     LUNA_AUX_FREE(g_visual_active_idx); LUNA_AUX_FREE(g_visual_active_flag); LUNA_AUX_FREE(render_order);
     LUNA_AUX_FREE(g_hover_mark); LUNA_AUX_FREE(g_hover_chain); LUNA_AUX_FREE(g_hover_next);
+    free(g_height_memo); g_height_memo = NULL; g_height_memo_cap = 0;
     LUNA_AUX_FREE(g_intrinsic_width_cache); LUNA_AUX_FREE(g_intrinsic_width_valid);
     LUNA_AUX_FREE(g_min_content_width_cache); LUNA_AUX_FREE(g_min_content_width_valid);
     LUNA_AUX_FREE(g_cached_eff_z); LUNA_AUX_FREE(g_sb_slots); LUNA_AUX_FREE(g_rc); LUNA_AUX_FREE(g_draw_rec);
@@ -24334,12 +25544,12 @@ void luna_shutdown(void) {
         if (blur_program) glDeleteProgram_(blur_program);
         if (backdrop_program) glDeleteProgram_(backdrop_program);
     }
-    free(g_font_ttf); g_font_ttf = NULL;
-    free(g_bold_font_ttf); g_bold_font_ttf = NULL;
-    free(g_cjk_font_ttf); g_cjk_font_ttf = NULL;
-    free(g_mono_font_ttf); g_mono_font_ttf = NULL;
-    free(g_icon_font_ttf); g_icon_font_ttf = NULL;
-    free(g_brand_font_ttf); g_brand_font_ttf = NULL;
+    font_bytes_free(g_font_ttf); g_font_ttf = NULL;
+    font_bytes_free(g_bold_font_ttf); g_bold_font_ttf = NULL;
+    font_bytes_free(g_cjk_font_ttf); g_cjk_font_ttf = NULL;
+    font_bytes_free(g_mono_font_ttf); g_mono_font_ttf = NULL;
+    font_bytes_free(g_icon_font_ttf); g_icon_font_ttf = NULL;
+    font_bytes_free(g_brand_font_ttf); g_brand_font_ttf = NULL;
     free(g_dyn_pixels); g_dyn_pixels = NULL;
     free(g_dyn_glyphs); g_dyn_glyphs = NULL; g_dyn_glyph_cap = 0; g_dyn_glyph_count = 0;
     g_dyn_hash_ready = 0;
