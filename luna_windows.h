@@ -276,6 +276,23 @@ static int luna_win_key(WPARAM vk) {
     }
 }
 
+static void luna_win_ev_move(double x, double y) {
+    if (!luna_win.config.on_mouse_move || !luna_win.config.on_mouse_move(x, y, luna_win.config.userdata))
+        luna_mouse_move(x, y);
+}
+static void luna_win_ev_button(int b, int action, int mods, double x, double y) {
+    if (!luna_win.config.on_mouse_button || !luna_win.config.on_mouse_button(b, action, mods, x, y, luna_win.config.userdata))
+        luna_mouse_button(b, action, mods, x, y);
+}
+static void luna_win_ev_scroll(double x, double y) {
+    if (!luna_win.config.on_scroll || !luna_win.config.on_scroll(x, y, luna_win.config.userdata))
+        luna_scroll(x, y);
+}
+static void luna_win_ev_char(unsigned int cp) {
+    if (!luna_win.config.on_char || !luna_win.config.on_char(cp, luna_win.config.userdata))
+        luna_char(cp);
+}
+
 static void luna_win_emit_utf16(wchar_t wc) {
     uint32_t cp;
     if (wc >= 0xD800 && wc <= 0xDBFF) {
@@ -290,7 +307,7 @@ static void luna_win_emit_utf16(wchar_t wc) {
         luna_win.pending_high_surrogate = 0;
         cp = (uint32_t)wc;
     }
-    luna_char(cp);
+    luna_win_ev_char(cp);
 }
 
 static void luna_win_set_cursor(int cursor_type) {
@@ -303,6 +320,13 @@ static void luna_win_set_cursor(int cursor_type) {
         case 5: id = IDC_SIZENS; break;
     }
     SetCursor(LoadCursor(NULL, id));
+}
+
+static LunaCloseCallbackFn luna_win_close_cb;
+static void* luna_win_close_ud;
+static void luna_win_set_close_handler(LunaCloseCallbackFn cb, void* userdata) {
+    luna_win_close_cb = cb;
+    luna_win_close_ud = userdata;
 }
 
 static void luna_win_close(void) {
@@ -525,6 +549,7 @@ static LRESULT CALLBACK luna_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             luna_win_drop((HDROP)wp);
             return 0;
         case WM_CLOSE:
+        if (luna_win_close_cb && !luna_win_close_cb(luna_win_close_ud)) return 0;
             luna_win.running = 0;
             DestroyWindow(hwnd);
             return 0;
@@ -543,14 +568,14 @@ static LRESULT CALLBACK luna_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             return 0;
         }
         case WM_MOUSEMOVE:
-            luna_mouse_move((double)GET_X_LPARAM(lp), (double)GET_Y_LPARAM(lp));
+        luna_win_ev_move((double)GET_X_LPARAM(lp), (double)GET_Y_LPARAM(lp));
             luna_win.redraw = 1;
             return 0;
         case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: {
             int b = msg == WM_LBUTTONDOWN ? LUNA_MOUSE_BUTTON_LEFT :
                     msg == WM_RBUTTONDOWN ? LUNA_MOUSE_BUTTON_RIGHT : LUNA_MOUSE_BUTTON_MIDDLE;
             SetCapture(hwnd); luna_win.mouse_captured = 1;
-            luna_mouse_button(b, LUNA_PRESS, luna_win_mods(),
+        luna_win_ev_button(b, LUNA_PRESS, luna_win_mods(),
                               GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
             luna_win.redraw = 1;
             return 0;
@@ -558,18 +583,18 @@ static LRESULT CALLBACK luna_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: {
             int b = msg == WM_LBUTTONUP ? LUNA_MOUSE_BUTTON_LEFT :
                     msg == WM_RBUTTONUP ? LUNA_MOUSE_BUTTON_RIGHT : LUNA_MOUSE_BUTTON_MIDDLE;
-            luna_mouse_button(b, LUNA_RELEASE, luna_win_mods(),
+        luna_win_ev_button(b, LUNA_RELEASE, luna_win_mods(),
                               GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
             if (luna_win.mouse_captured) { ReleaseCapture(); luna_win.mouse_captured = 0; }
             luna_win.redraw = 1;
             return 0;
         }
         case WM_MOUSEWHEEL:
-            luna_scroll(0.0, (double)GET_WHEEL_DELTA_WPARAM(wp) / (double)WHEEL_DELTA);
+        luna_win_ev_scroll(0.0, (double)GET_WHEEL_DELTA_WPARAM(wp) / (double)WHEEL_DELTA);
             luna_win.redraw = 1;
             return 0;
         case WM_MOUSEHWHEEL:
-            luna_scroll((double)GET_WHEEL_DELTA_WPARAM(wp) / (double)WHEEL_DELTA, 0.0);
+        luna_win_ev_scroll((double)GET_WHEEL_DELTA_WPARAM(wp) / (double)WHEEL_DELTA, 0.0);
             luna_win.redraw = 1;
             return 0;
         case WM_KEYDOWN: case WM_SYSKEYDOWN:
@@ -749,6 +774,7 @@ int luna_app_run(const LunaAppConfig* user_cfg) {
     platform.begin_resize = luna_win_begin_resize;
     platform.set_title = luna_win_set_title;
     platform.system_notify = luna_win_system_notify;
+    platform.set_close_handler = luna_win_set_close_handler;
     platform.set_drop_handler = luna_win_set_drop_handler;
     luna_set_platform(&platform);
 

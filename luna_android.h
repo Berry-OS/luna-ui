@@ -223,7 +223,24 @@ static void luna_android_emit_touch(AInputEvent*e,size_t index,int phase){
     if(!luna_android.config.on_touch||
        !luna_android.config.on_touch(&event,luna_android.config.userdata))luna_touch(&event);
 }
-static int luna_android_process_input(AInputEvent*e){
+static void luna_android_ev_move(double x, double y) {
+    if (!luna_android.config.on_mouse_move || !luna_android.config.on_mouse_move(x, y, luna_android.config.userdata))
+        luna_mouse_move(x, y);
+}
+static void luna_android_ev_button(int b, int action, int mods, double x, double y) {
+    if (!luna_android.config.on_mouse_button || !luna_android.config.on_mouse_button(b, action, mods, x, y, luna_android.config.userdata))
+        luna_mouse_button(b, action, mods, x, y);
+}
+static void luna_android_ev_scroll(double x, double y) {
+    if (!luna_android.config.on_scroll || !luna_android.config.on_scroll(x, y, luna_android.config.userdata))
+        luna_scroll(x, y);
+}
+static void luna_android_ev_char(unsigned int cp) {
+    if (!luna_android.config.on_char || !luna_android.config.on_char(cp, luna_android.config.userdata))
+        luna_char(cp);
+}
+
+static int luna_android_process_input(AInputEvent*e) {
     int type=AInputEvent_getType(e);
     if(type==AINPUT_EVENT_TYPE_MOTION){
         int action=AMotionEvent_getAction(e),masked=action&AMOTION_EVENT_ACTION_MASK;
@@ -231,13 +248,14 @@ static int luna_android_process_input(AInputEvent*e){
         size_t index=(size_t)((action&AMOTION_EVENT_ACTION_POINTER_INDEX_MASK)>>AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
         int tool=count?AMotionEvent_getToolType(e,index<count?index:0):AMOTION_EVENT_TOOL_TYPE_UNKNOWN;
         if(masked==AMOTION_EVENT_ACTION_SCROLL){
-            luna_scroll(AMotionEvent_getAxisValue(e,AMOTION_EVENT_AXIS_HSCROLL,0),
+            luna_android_ev_scroll(AMotionEvent_getAxisValue(e,AMOTION_EVENT_AXIS_HSCROLL,0),
                         AMotionEvent_getAxisValue(e,AMOTION_EVENT_AXIS_VSCROLL,0));return 1;
         }
         if(tool==AMOTION_EVENT_TOOL_TYPE_MOUSE){
-            float x=AMotionEvent_getX(e,0),y=AMotionEvent_getY(e,0);luna_mouse_move(x,y);
-            if(masked==AMOTION_EVENT_ACTION_DOWN)luna_mouse_button(LUNA_MOUSE_BUTTON_LEFT,LUNA_PRESS,0,x,y);
-            else if(masked==AMOTION_EVENT_ACTION_UP||masked==AMOTION_EVENT_ACTION_CANCEL)luna_mouse_button(LUNA_MOUSE_BUTTON_LEFT,LUNA_RELEASE,0,x,y);
+            float x=AMotionEvent_getX(e,0),y=AMotionEvent_getY(e,0);
+            luna_android_ev_move(x,y);
+            if(masked==AMOTION_EVENT_ACTION_DOWN)luna_android_ev_button(LUNA_MOUSE_BUTTON_LEFT,LUNA_PRESS,0,x,y);
+            else if(masked==AMOTION_EVENT_ACTION_UP||masked==AMOTION_EVENT_ACTION_CANCEL)luna_android_ev_button(LUNA_MOUSE_BUTTON_LEFT,LUNA_RELEASE,0,x,y);
             return 1;
         }
         if(masked==AMOTION_EVENT_ACTION_MOVE){
@@ -250,11 +268,23 @@ static int luna_android_process_input(AInputEvent*e){
         }
         return 1;
     }
-    if(type==AINPUT_EVENT_TYPE_KEY){int act=AKeyEvent_getAction(e),key=AKeyEvent_getKeyCode(e),meta=AKeyEvent_getMetaState(e);int la=act==AKEY_EVENT_ACTION_DOWN?(AKeyEvent_getRepeatCount(e)?LUNA_REPEAT:LUNA_PRESS):LUNA_RELEASE;{int lk=luna_android_keycode(key),sc=AKeyEvent_getScanCode(e),lm=luna_android_mods(meta);if(!luna_android.config.on_key||!luna_android.config.on_key(lk,sc,la,lm,luna_android.config.userdata))luna_key(lk,sc,la,lm);}if(la==LUNA_PRESS){int cp=luna_android_unicode_char(key,meta);if(cp>0)luna_char((unsigned)cp);}return 1;}
+    if(type==AINPUT_EVENT_TYPE_KEY) {
+        int act=AKeyEvent_getAction(e),key=AKeyEvent_getKeyCode(e),meta=AKeyEvent_getMetaState(e);
+        int la=act==AKEY_EVENT_ACTION_DOWN?(AKeyEvent_getRepeatCount(e)?LUNA_REPEAT:LUNA_PRESS):LUNA_RELEASE;
+        {
+            int lk=luna_android_keycode(key),sc=AKeyEvent_getScanCode(e),lm=luna_android_mods(meta);
+            if(!luna_android.config.on_key||!luna_android.config.on_key(lk,sc,la,lm,luna_android.config.userdata))luna_key(lk,sc,la,lm);
+        }
+        if(la==LUNA_PRESS) {
+            int cp=luna_android_unicode_char(key,meta);
+            if(cp>0)luna_android_ev_char((unsigned)cp);
+        }
+        return 1;
+    }
     return 0;
 }
 
-static void*luna_android_thread(void*unused){(void)unused;luna_android.looper=ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);double prev=luna_android_time_impl();AInputQueue*attached=NULL;while(1){ANativeWindow*window;AInputQueue*input;pthread_mutex_lock(&luna_android.mutex);while(!luna_android.destroy_requested&&!luna_android.window&&!luna_android.input)pthread_cond_wait(&luna_android.cond,&luna_android.mutex);window=luna_android.window;input=luna_android.input;pthread_mutex_unlock(&luna_android.mutex);if(luna_android.destroy_requested)break;if(input!=attached){if(attached)AInputQueue_detachLooper(attached);attached=input;if(attached)AInputQueue_attachLooper(attached,luna_android.looper,1,NULL,NULL);}int ident;while((ident=ALooper_pollAll(0,NULL,NULL,NULL))>=0){(void)ident;if(attached){AInputEvent*e;while(AInputQueue_getEvent(attached,&e)>=0){if(AInputQueue_preDispatchEvent(attached,e))continue;int handled=luna_android_process_input(e);AInputQueue_finishEvent(attached,e,handled);}}}
+static void*luna_android_thread(void*unused){(void)unused;luna_android.looper=ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);double prev=luna_android_time_impl();AInputQueue*attached=NULL;while(1){ANativeWindow*window;AInputQueue*input;pthread_mutex_lock(&luna_android.mutex);while(!luna_android.destroy_requested&&!luna_android.window&&!luna_android.input)pthread_cond_wait(&luna_android.cond,&luna_android.mutex);window=luna_android.window;input=luna_android.input;pthread_mutex_unlock(&luna_android.mutex);if(luna_android.destroy_requested)break;if(input!=attached){if(attached)AInputQueue_detachLooper(attached);attached=input;if(attached)AInputQueue_attachLooper(attached,luna_android.looper,1,NULL,NULL);}int ident;while((ident=ALooper_pollOnce(0,NULL,NULL,NULL))>=0){(void)ident;if(attached){AInputEvent*e;while(AInputQueue_getEvent(attached,&e)>=0){if(AInputQueue_preDispatchEvent(attached,e))continue;int handled=luna_android_process_input(e);AInputQueue_finishEvent(attached,e,handled);}}}
         if(window&&luna_android.surface==EGL_NO_SURFACE){if(luna_android_egl_init(window)&&luna_android_core_init())prev=luna_android_time_impl();}
         if(!window&&luna_android.surface!=EGL_NO_SURFACE){if(luna_android.core_initialized){if(luna_android.config.on_shutdown)luna_android.config.on_shutdown(luna_android.config.userdata);luna_shutdown();luna_android.core_initialized=0;}luna_android_egl_shutdown();}
         if(luna_android.core_initialized&&window){double now=luna_android_time_impl(),dt=now-prev;prev=now;if(dt<0||dt>.25)dt=1.0/60.0;if(luna_android.config.on_frame)luna_android.config.on_frame(dt,luna_android.config.userdata);(void)luna_needs_redraw(now,dt);if(!luna_android.config.custom_render)luna_render(luna_android.fb_width,luna_android.fb_height);if(luna_android.config.on_render)luna_android.config.on_render(luna_android.fb_width,luna_android.fb_height,luna_android.config.userdata);eglSwapBuffers(luna_android.display,luna_android.surface);}else luna_android_sleep_millis(10);

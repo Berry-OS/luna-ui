@@ -162,8 +162,26 @@ static int luna_ios_setup_core(LunaIOSView* view){
 - (void)frame:(CADisplayLink*)link{(void)link;double now=luna_ios_time_impl(),dt=now-self.previous;self.previous=now;if(dt<0||dt>.25)dt=1.0/60.0;if(luna_ios.config.on_frame)luna_ios.config.on_frame(dt,luna_ios.config.userdata);[EAGLContext setCurrentContext:self.context];glBindFramebuffer(GL_FRAMEBUFFER,self.framebuffer);(void)luna_needs_redraw(now,dt);if(!luna_ios.config.custom_render)luna_render(self.framebufferWidth,self.framebufferHeight);if(luna_ios.config.on_render)luna_ios.config.on_render(self.framebufferWidth,self.framebufferHeight,luna_ios.config.userdata);glBindRenderbuffer(GL_RENDERBUFFER,self.colorRenderbuffer);[self.context presentRenderbuffer:GL_RENDERBUFFER];}
 - (BOOL)canBecomeFirstResponder{return YES;}
 - (BOOL)hasText{return YES;}
-- (void)insertText:(NSString*)text{NSUInteger i=0;while(i<text.length){unichar a=[text characterAtIndex:i++];uint32_t cp=a;if(a>=0xD800&&a<=0xDBFF&&i<text.length){unichar b=[text characterAtIndex:i];if(b>=0xDC00&&b<=0xDFFF){i++;cp=0x10000+((a-0xD800)<<10)+(b-0xDC00);}}luna_char(cp);}}
-- (void)deleteBackward{luna_key(LUNA_KEY_BACKSPACE,0,LUNA_PRESS,0);luna_key(LUNA_KEY_BACKSPACE,0,LUNA_RELEASE,0);}
+- (void)insertText:(NSString*)text {
+    NSUInteger i=0;
+    while(i<text.length) {
+        unichar a=[text characterAtIndex:i++];
+        uint32_t cp=a;
+        if(a>=0xD800&&a<=0xDBFF&&i<text.length) {
+            unichar b=[text characterAtIndex:i];
+            if(b>=0xDC00&&b<=0xDFFF) {
+                i++;
+                cp=0x10000+((a-0xD800)<<10)+(b-0xDC00);
+            }
+        }
+        if(!luna_ios.config.on_char||!luna_ios.config.on_char(cp,luna_ios.config.userdata))luna_char(cp);
+    }
+}
+- (void)deleteBackward {
+    if(luna_ios.config.on_key&&luna_ios.config.on_key(LUNA_KEY_BACKSPACE,0,LUNA_PRESS,0,luna_ios.config.userdata))return;
+    luna_key(LUNA_KEY_BACKSPACE,0,LUNA_PRESS,0);
+    luna_key(LUNA_KEY_BACKSPACE,0,LUNA_RELEASE,0);
+}
 - (UIKeyboardType)keyboardType{return UIKeyboardTypeDefault;}
 - (void)lunaEmitTouches:(NSSet<UITouch*>*)touches phase:(int)phase{
     for(UITouch*t in touches){

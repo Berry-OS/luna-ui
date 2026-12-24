@@ -177,6 +177,23 @@ static int luna_mac_key(NSEvent* e) {
     }
 }
 
+static void luna_mac_ev_move(double x, double y) {
+    if (!luna_mac.config.on_mouse_move || !luna_mac.config.on_mouse_move(x, y, luna_mac.config.userdata))
+        luna_mouse_move(x, y);
+}
+static void luna_mac_ev_button(int b, int action, int mods, double x, double y) {
+    if (!luna_mac.config.on_mouse_button || !luna_mac.config.on_mouse_button(b, action, mods, x, y, luna_mac.config.userdata))
+        luna_mouse_button(b, action, mods, x, y);
+}
+static void luna_mac_ev_scroll(double x, double y) {
+    if (!luna_mac.config.on_scroll || !luna_mac.config.on_scroll(x, y, luna_mac.config.userdata))
+        luna_scroll(x, y);
+}
+static void luna_mac_ev_char(unsigned int cp) {
+    if (!luna_mac.config.on_char || !luna_mac.config.on_char(cp, luna_mac.config.userdata))
+        luna_char(cp);
+}
+
 static void luna_mac_emit_string(NSString* text) {
     NSUInteger i = 0;
     while (i < text.length) {
@@ -190,7 +207,7 @@ static void luna_mac_emit_string(NSString* text) {
                                + ((uint32_t)b - 0xDC00u);
             }
         }
-        luna_char(cp);
+        luna_mac_ev_char(cp);
     }
 }
 
@@ -253,10 +270,11 @@ static char* luna_mac_get_clipboard(void) {
     return p;
 }
 
+static NSRect luna_mac_caret;
 static void luna_mac_text_input(int enabled, float x, float y, float w, float h) {
-    (void)x; (void)y; (void)w; (void)h;
+    luna_mac_caret = NSMakeRect(x, y, w, h);   /* where the IME puts its candidates */
     /* The OpenGL view remains first responder for shortcuts and focus
-     * navigation. Only the IME marked-text state is ended on blur. */
+      * navigation. Only the IME marked-text state is ended on blur. */
     [luna_mac.window makeFirstResponder:luna_mac.view];
     if (!enabled) [luna_mac.view unmarkText];
 }
@@ -289,21 +307,48 @@ static int luna_mac_raw_key(int key, int scan, int action, int mods) {
     (void)b;
 }
 
-- (void)mouseMoved:(NSEvent*)e { NSPoint p=[self lunaPoint:e]; luna_mouse_move(p.x,p.y); }
+- (void)mouseMoved:(NSEvent*)e {
+    NSPoint p=[self lunaPoint:e];
+    luna_mac_ev_move(p.x,p.y);
+}
 - (void)mouseDragged:(NSEvent*)e { [self mouseMoved:e]; }
 - (void)rightMouseDragged:(NSEvent*)e { [self mouseMoved:e]; }
 - (void)otherMouseDragged:(NSEvent*)e { [self mouseMoved:e]; }
-- (void)mouseDown:(NSEvent*)e { NSPoint p=[self lunaPoint:e]; luna_mouse_button(LUNA_MOUSE_BUTTON_LEFT,LUNA_PRESS,luna_mac_mods(e.modifierFlags),p.x,p.y); }
-- (void)mouseUp:(NSEvent*)e { NSPoint p=[self lunaPoint:e]; luna_mouse_button(LUNA_MOUSE_BUTTON_LEFT,LUNA_RELEASE,luna_mac_mods(e.modifierFlags),p.x,p.y); }
-- (void)rightMouseDown:(NSEvent*)e { NSPoint p=[self lunaPoint:e]; luna_mouse_button(LUNA_MOUSE_BUTTON_RIGHT,LUNA_PRESS,luna_mac_mods(e.modifierFlags),p.x,p.y); }
-- (void)rightMouseUp:(NSEvent*)e { NSPoint p=[self lunaPoint:e]; luna_mouse_button(LUNA_MOUSE_BUTTON_RIGHT,LUNA_RELEASE,luna_mac_mods(e.modifierFlags),p.x,p.y); }
-- (void)otherMouseDown:(NSEvent*)e { NSPoint p=[self lunaPoint:e]; luna_mouse_button(LUNA_MOUSE_BUTTON_MIDDLE,LUNA_PRESS,luna_mac_mods(e.modifierFlags),p.x,p.y); }
-- (void)otherMouseUp:(NSEvent*)e { NSPoint p=[self lunaPoint:e]; luna_mouse_button(LUNA_MOUSE_BUTTON_MIDDLE,LUNA_RELEASE,luna_mac_mods(e.modifierFlags),p.x,p.y); }
-- (void)scrollWheel:(NSEvent*)e { luna_scroll(e.scrollingDeltaX / 10.0, e.scrollingDeltaY / 10.0); }
+- (void)mouseDown:(NSEvent*)e {
+    NSPoint p=[self lunaPoint:e];
+    luna_mac_ev_button(LUNA_MOUSE_BUTTON_LEFT,LUNA_PRESS,luna_mac_mods(e.modifierFlags),p.x,p.y);
+}
+- (void)mouseUp:(NSEvent*)e {
+    NSPoint p=[self lunaPoint:e];
+    luna_mac_ev_button(LUNA_MOUSE_BUTTON_LEFT,LUNA_RELEASE,luna_mac_mods(e.modifierFlags),p.x,p.y);
+}
+- (void)rightMouseDown:(NSEvent*)e {
+    NSPoint p=[self lunaPoint:e];
+    luna_mac_ev_button(LUNA_MOUSE_BUTTON_RIGHT,LUNA_PRESS,luna_mac_mods(e.modifierFlags),p.x,p.y);
+}
+- (void)rightMouseUp:(NSEvent*)e {
+    NSPoint p=[self lunaPoint:e];
+    luna_mac_ev_button(LUNA_MOUSE_BUTTON_RIGHT,LUNA_RELEASE,luna_mac_mods(e.modifierFlags),p.x,p.y);
+}
+- (void)otherMouseDown:(NSEvent*)e {
+    NSPoint p=[self lunaPoint:e];
+    luna_mac_ev_button(LUNA_MOUSE_BUTTON_MIDDLE,LUNA_PRESS,luna_mac_mods(e.modifierFlags),p.x,p.y);
+}
+- (void)otherMouseUp:(NSEvent*)e {
+    NSPoint p=[self lunaPoint:e];
+    luna_mac_ev_button(LUNA_MOUSE_BUTTON_MIDDLE,LUNA_RELEASE,luna_mac_mods(e.modifierFlags),p.x,p.y);
+}
+- (void)scrollWheel:(NSEvent*)e {
+    luna_mac_ev_scroll(e.scrollingDeltaX / 10.0, e.scrollingDeltaY / 10.0);
+}
 
 - (void)keyDown:(NSEvent*)e {
     int key = luna_mac_key(e), action = e.isARepeat ? LUNA_REPEAT : LUNA_PRESS;
     int mods = luna_mac_mods(e.modifierFlags);
+    if (self.hasMarkedText) {
+        [self interpretKeyEvents:@[e]];
+        return;
+    }
     if (luna_mac_raw_key(key, (int)e.keyCode, action, mods)) return;
     luna_key(key, (int)e.keyCode, action, mods);
     [self interpretKeyEvents:@[e]];
@@ -318,16 +363,24 @@ static int luna_mac_raw_key(int key, int scan, int action, int mods) {
     (void)replacementRange;
     NSString* s = [string isKindOfClass:[NSAttributedString class]] ?
                   [(NSAttributedString*)string string] : (NSString*)string;
-    luna_mac_emit_string(s);
     self.lunaMarkedText = nil;
+    luna_ime_clear();
+    luna_mac_emit_string(s);
 }
 - (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
     (void)selectedRange; (void)replacementRange;
     NSAttributedString* a = [string isKindOfClass:[NSAttributedString class]] ? string :
         [[NSAttributedString alloc] initWithString:(NSString*)string];
     self.lunaMarkedText = [[NSMutableAttributedString alloc] initWithAttributedString:a];
+    {
+        const char* u = a.string.UTF8String;
+        luna_ime_set_preedit(u, 0, u ? (int)strlen(u) : 0);
+    }
 }
-- (void)unmarkText { self.lunaMarkedText = nil; }
+- (void)unmarkText {
+    self.lunaMarkedText = nil;
+    luna_ime_clear();
+}
 - (BOOL)hasMarkedText { return self.lunaMarkedText.length != 0; }
 - (NSRange)markedRange { return self.hasMarkedText ? NSMakeRange(0,self.lunaMarkedText.length) : NSMakeRange(NSNotFound,0); }
 - (NSRange)selectedRange { return NSMakeRange(0,0); }
@@ -336,8 +389,10 @@ static int luna_mac_raw_key(int key, int scan, int action, int mods) {
 - (NSUInteger)characterIndexForPoint:(NSPoint)point { (void)point; return 0; }
 - (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actualRange {
     (void)range; if(actualRange)*actualRange=NSMakeRange(0,0);
-    NSRect r = [self.window convertRectToScreen:[self convertRect:self.bounds toView:nil]];
-    r.size = NSMakeSize(1,20); return r;
+    NSRect c = luna_mac_caret;
+    if (c.size.height <= 0) c = NSMakeRect(0, self.bounds.size.height - 20, 1, 20);
+    c.origin.y = self.bounds.size.height - c.origin.y - c.size.height;
+    return [self.window convertRectToScreen:[self convertRect:c toView:nil]];
 }
 - (void)doCommandBySelector:(SEL)selector { (void)selector; }
 
@@ -369,7 +424,23 @@ static void luna_mac_frame(NSTimer* timer) {
     }
 }
 
+static LunaCloseCallbackFn luna_mac_close_cb;
+static void* luna_mac_close_ud;
+static void luna_mac_set_close_handler(LunaCloseCallbackFn cb, void* userdata) {
+    luna_mac_close_cb = cb;
+    luna_mac_close_ud = userdata;
+}
+
 @implementation LunaMacDelegate
+- (BOOL)windowShouldClose:(NSWindow*)sender {
+    (void)sender;
+    return !luna_mac_close_cb || luna_mac_close_cb(luna_mac_close_ud) != 0;
+}
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)sender {
+    (void)sender;
+    if (luna_mac.running && luna_mac_close_cb && !luna_mac_close_cb(luna_mac_close_ud)) return NSTerminateCancel;
+    return NSTerminateNow;
+}
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)sender { (void)sender; return YES; }
 - (void)windowWillClose:(NSNotification*)notification { (void)notification; luna_mac.running = 0; [NSApp terminate:nil]; }
 @end
@@ -451,6 +522,7 @@ int luna_app_run(const LunaAppConfig* user_cfg) {
     platform.begin_resize=luna_mac_begin_resize;
     platform.set_title=luna_mac_set_title;
     platform.system_notify=luna_mac_system_notify;
+    platform.set_close_handler=luna_mac_set_close_handler;
     luna_set_platform(&platform);
 
     memset(&init,0,sizeof(init));

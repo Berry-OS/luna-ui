@@ -647,7 +647,7 @@ static void test_synthetic_bold_metrics(void) {
         check_near(measure_text_width(NULL, samples[i]), width, 0.001f,
                    "synthetic bold line layout agrees with Paint measurement");
         check_true(count_text_lines(NULL, samples[i], ceilf(width), 0.0f, 32.0f,
-                                   10, 0, 0, 0, NULL) == 1,
+                                   10, 0, 0, 0) == 1,
                    "text fitting its measured width stays on one line");
         text_metrics_end();
     }
@@ -655,7 +655,44 @@ static void test_synthetic_bold_metrics(void) {
     font_loaded = saved_loaded;
 }
 
+static void test_position_override(void) {
+    luna_reset_css();
+    luna_parse_html("<body><div id=\"popup\"></div></body>");
+    luna_parse_css("#popup{position:absolute;left:10%;top:20%}");
+    int idx = luna_get_element_by_id("popup");
+    check_true(idx >= 0, "popup fixture is addressable");
+    if (idx < 0) return;
+    luna_set_position(idx, 37.0f, 51.0f);
+    LunaElement *popup = &elements[idx];
+    update_element_style(popup);
+    check_true(!popup->pct_left && !popup->pct_top, "popup retains pixel coordinates");
+    check_near(popup->raw_left, 37.0f, 0.01f, "popup left survives restyling");
+    check_near(popup->raw_top, 51.0f, 0.01f, "popup top survives restyling");
+}
+
+static void test_bold_collection(void) {
+    /* Two faces at 20 and 48. The second points to a shared OS/2 table at 76. */
+    unsigned char data[140] = {0};
+    memcpy(data, "ttcf", 4);
+    data[11] = 2;
+    data[15] = 20;
+    data[19] = 48;
+    data[53] = 1;
+    memcpy(data + 60, "OS/2", 4);
+    data[71] = 76;
+    data[75] = 64;
+    data[80] = 2;
+    data[81] = 188; /* weight 700 */
+    data[83] = 5;
+    check_true(bold_face_offset(data, sizeof data) == 48, "select upright bold face");
+    check_true(bold_face_offset(data, sizeof data - 1) == 20, "skip truncated OS/2 table");
+    data[139] = 1;
+    check_true(bold_face_offset(data, sizeof data) == 20, "skip italic bold face");
+}
+
 int main(void) {
+    test_bold_collection();
+    test_position_override();
     test_synthetic_bold_metrics();
     test_example_layout();
     test_gradient_geometry_and_color();

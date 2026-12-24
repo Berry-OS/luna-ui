@@ -32,8 +32,8 @@
  * ordinary values only.
  */
 #define CSS_MAX_SELECTORS  4096   /* per rule: a sanity bound, not storage */
-#define CSS_MAX_PARTS        64   /* simple selectors in one complex selector */
-#define CSS_MAX_COMPOUNDS    24   /* compounds in one complex selector */
+#define CSS_MAX_PARTS        12
+#define CSS_MAX_COMPOUNDS     8
 #define CSS_MAX_DECLS      4096   /* per rule: a sanity bound, not storage */
 #define CSS_MAX_RULES       512
 #define CSS_MAX_ATRULES      64
@@ -88,11 +88,11 @@ typedef enum {
 
 typedef struct {
     CSSSelectorPartType type;
-    char attr_op[4];                     /* "=", "~=", "|=", "^=", "$=", "*="  */
-    bool zero;                           /* inside :where(): adds no specificity */
-    const char *name;                    /* never NULL; owned by the selector */
-    const char *pseudo_arg;
-    const char *attr_val;
+    char name[CSS_MAX_STR];       /* tag / class / id / attr name / pseudo */
+    char attr_op[4];              /* =, ~=, |=, ^=, $=, *= */
+    char attr_val[CSS_MAX_STR];   /* attribute value */
+    const char *pseudo_arg;       /* :nth-child(2n+1) argument, "" for none */
+    int no_spec;                  /* written inside :where(): adds no specificity */
 } CSSSelectorPart;
 
 /* One compound selector: sequence of parts with a combinator prefix */
@@ -103,9 +103,11 @@ typedef struct {
     int specificity;                     /* (id<<16)|(cls<<8)|type */
 } CSSCompound;
 
-/* One full selector (chain of compounds) */
+/* One full selector (chain of compounds).  The compounds, their parts and the
+ * pseudo arguments are one exactly sized block, owned by the selector
+ * (css_selector_release()). */
 typedef struct {
-    CSSCompound *compounds;              /* one block with the parts and their text */
+    CSSCompound *compounds;
     int compound_count;
     int specificity;
 } CSSSelector;
@@ -134,7 +136,11 @@ typedef struct {
      * needs it to build the selectors of the rules inside this one. */
     const char *sel_src;
     size_t sel_len;
-    int layer;                /* the @layer it is in, see css_layer_rank(); 0 = none */
+    /* What the rule sits in: 1-based indices into the sheet's `context` list,
+     * 0 for none.  `media` is set only for an @media written inside a rule (it
+     * includes the outer conditions); container conditions of nested
+     * @container blocks are joined by '\x1f'. */
+    int layer, container, media;
 } CSSRule;
 
 /* One @-rule */
@@ -156,6 +162,10 @@ typedef struct {
     int        at_rule_count;
     int        at_rule_cap;
     int        next_source_order;
+    /* Cascade layers (full dotted names, in the order they first appear), and
+     * the @container / nested @media conditions rules refer to. */
+    struct { char *text; char kind; } *context;    /* kind: 'l' layer, 'c' container, 'm' media */
+    int        context_count, context_cap;
     char      *charset;
     /* error info */
     int        error_count;
@@ -275,6 +285,35 @@ static void lex_skip_ws(Lexer *l) {
     }
 }
 
+/* The escape at s[i] (a backslash): its whole length, with the digits of a hex
+ * escape and the one space that may end it.  out, if any, gets the character
+ * as UTF-8 (up to 4 bytes) and *on its length. */
+static size_t css_escape(const char *s, size_t n, size_t i, char *out, int *on) {
+    size_t k = i + 1;
+    unsigned cp = 0;
+    while (k < n && k < i + 7 && isxdigit((unsigned char)s[k])) {
+        cp = cp * 16u + (unsigned)(isdigit((unsigned char)s[k]) ? s[k] - '0' : (s[k] | 32) - 'a' + 10);
+        k++;
+    }
+    if (k == i + 1) {                                  /* not hex: the next character itself */
+        if (k < n) { if (out) { out[0] = s[k]; *on = 1; } return 2; }
+        if (out) *on = 0;
+        return 1;
+    }
+    if (k < n && isspace((unsigned char)s[k])) k++;
+    if (!out) return k - i;
+    if (!cp || cp > 0x10FFFF) cp = 0xFFFD;
+    int o = 0;
+    if (cp < 0x80) out[o++] = (char)cp;
+    else {
+        int more = cp < 0x800 ? 1 : cp < 0x10000 ? 2 : 3;
+        out[o++] = (char)((more == 1 ? 0xC0 : more == 2 ? 0xE0 : 0xF0) | cp >> (6 * more));
+        while (more--) out[o++] = (char)(0x80 | (cp >> (6 * more) & 63));
+    }
+    *on = o;
+    return k - i;
+}
+
 /* Read a CSS identifier into buf (max buflen-1 chars). Returns length. */
 static int lex_ident(Lexer *l, char *buf, int buflen) {
     int n = 0;
@@ -282,10 +321,10 @@ static int lex_ident(Lexer *l, char *buf, int buflen) {
     while (!lex_eof(l)) {
         char c = lex_peek(l);
         if (c == '\\' && (l->pos + 1) < l->len) {
-            /* simple escape: skip backslash, take next char */
-            lex_advance(l);
-            c = lex_advance(l);
-            if (n < buflen - 1) buf[n++] = c;
+            char u[4];
+            int un = 0;
+            for (size_t k = css_escape(l->src, l->len, l->pos, u, &un); k > 0; k--) lex_advance(l);
+            for (int k = 0; k < un && n < buflen - 1; k++) buf[n++] = u[k];
             continue;
         }
         if (isalnum((unsigned char)c) || c == '-' || c == '_' ||
@@ -331,7 +370,12 @@ static int lex_until(Lexer *l, char *buf, int buflen, const char *stops) {
     while (!lex_eof(l)) {
         char c = lex_peek(l);
         if (depth == 0 && strchr(stops, c)) break;
-        if (c == '(') depth++;
+        if (c == '\\' && l->pos + 1 < l->len) {              /* an escaped character stops nothing */
+            if (n < buflen - 1) buf[n++] = c;
+            lex_advance(l);
+            c = lex_peek(l);
+        }
+        else if (c == '(') depth++;
         else if (c == ')') { if (depth > 0) depth--; else break; }
         else if (c == '"' || c == '\'') {
             /* read quoted string as a unit */
@@ -385,73 +429,120 @@ static int css_starts_with_ci(const char *s, const char *prefix) {
     return 1;
 }
 
+/* ── Specificity ─────────────────────────────────────────────────────── */
+
+static int calc_specificity(const CSSSelector *sel) {
+    int a = 0, b = 0, c = 0;
+    for (int i = 0; i < sel->compound_count; i++) {
+        const CSSCompound *cmp = &sel->compounds[i];
+        for (int j = 0; j < cmp->part_count; j++) {
+            const CSSSelectorPart *p = &cmp->parts[j];
+            switch (p->type) {
+            case CSS_SEL_ID:            a++; break;
+            case CSS_SEL_CLASS:
+            case CSS_SEL_ATTR:
+            case CSS_SEL_ATTR_EQ:
+            case CSS_SEL_ATTR_INCLUDES:
+            case CSS_SEL_ATTR_DASH:
+            case CSS_SEL_ATTR_PREFIX:
+            case CSS_SEL_ATTR_SUFFIX:
+            case CSS_SEL_ATTR_SUBSTR:
+            case CSS_SEL_PSEUDO_CLASS:  b++; break;
+            case CSS_SEL_TYPE:          c++; break;
+            default: break;
+            }
+        }
+    }
+    return (a << 16) | (b << 8) | c;
+}
+
+/* ── Selector parser ─────────────────────────────────────────────────── */
+
+/* Forward declaration */
 static void parse_rule_block(Lexer *l, CSSRule *rule, CSSCallbacks *cb);
 static void skip_block(Lexer *l);
 
-/* ── Cascade layers ──────────────────────────────────────────────────────
- * Ids are stable; ranks move when a sublayer is declared, which sorts just
- * below its parent.  A higher rank wins, and rules outside any layer (id 0)
- * win over every layer. */
-#define CSS_MAX_LAYERS 512
-#define CSS_LAYER_UA (-1)            /* the browser's own sheet, below everything */
-static struct { char *name; int rank; } g_css_layers[CSS_MAX_LAYERS];
-static int g_css_layer_count, g_css_layer_cur, g_css_layers_moved;
+/* Fails when the pseudo argument does not fit args[0..cap). */
+static int parse_selector_part(Lexer *l, CSSSelectorPart *part, char *args, size_t cap, size_t *used) {
+    char c = lex_peek(l);
+    memset(part, 0, sizeof *part);
+    part->pseudo_arg = "";
 
-static int css_layer_rank(int id) {
-    if (id == CSS_LAYER_UA) return 0;
-    return id > 0 && id <= g_css_layer_count ? g_css_layers[id - 1].rank : CSS_MAX_LAYERS + 1;
-}
+    if (c == '*') {
+        lex_advance(l);
+        part->type = CSS_SEL_UNIVERSAL;
+        strcpy(part->name, "*");
+    } else if (c == '.') {
+        lex_advance(l);
+        part->type = CSS_SEL_CLASS;
+        lex_ident(l, part->name, CSS_MAX_STR);
+    } else if (c == '#') {
+        lex_advance(l);
+        part->type = CSS_SEL_ID;
+        lex_ident(l, part->name, CSS_MAX_STR);
+    } else if (c == ':') {
+        lex_advance(l);
+        bool dbl = (lex_peek(l) == ':');
+        if (dbl) lex_advance(l);
+        part->type = dbl ? CSS_SEL_PSEUDO_ELEM : CSS_SEL_PSEUDO_CLASS;
+        lex_ident(l, part->name, CSS_MAX_STR);
+        if (lex_peek(l) == '(') {
+            lex_advance(l);
+            size_t from = l->pos;
+            char *arg = args + *used;
+            if (cap - *used < 2) return 0;
+            lex_until(l, arg, (int)(cap - *used), ")");
+            size_t n = strlen(arg);
+            if (l->pos - from >= cap - *used) return 0;
+            part->pseudo_arg = arg;
+            *used += n + 1;
+            if (lex_peek(l) == ')') lex_advance(l);
+        }
+    } else if (c == '[') {
+        lex_advance(l);
+        lex_skip_ws(l);
+        char attr[CSS_MAX_STR] = {0};
+        lex_ident(l, attr, CSS_MAX_STR);
+        snprintf(part->name, CSS_MAX_STR, "%s", attr);
+        lex_skip_ws(l);
+        char nc = lex_peek(l);
+        if (nc == ']') {
+            lex_advance(l);
+            part->type = CSS_SEL_ATTR;
+        } else {
+            /* parse operator */
+            char op[4] = {0};
+            if (nc != '=') {
+                op[0] = nc; op[1] = '='; op[2] = '\0';
+                lex_advance(l); lex_advance(l);
+            } else {
+                op[0] = '='; op[1] = '\0';
+                lex_advance(l);
+            }
+            snprintf(part->attr_op, sizeof(part->attr_op), "%s", op);
+            lex_skip_ws(l);
+            if (lex_peek(l) == '"' || lex_peek(l) == '\'') {
+                lex_string(l, part->attr_val, CSS_MAX_STR);
+            } else {
+                lex_ident(l, part->attr_val, CSS_MAX_STR);
+            }
+            lex_skip_ws(l);
+            if (lex_peek(l) == ']') lex_advance(l);
 
-static void css_layers_reset(void) {
-    while (g_css_layer_count > 0) free(g_css_layers[--g_css_layer_count].name);
-    g_css_layer_cur = 0;
-}
-
-/* The layer `name` ("a" or "a.b"; "" = a new anonymous one) inside `parent`. */
-static int css_layer_id(int parent, const char *name, size_t n) {
-    while (n && isspace((unsigned char)*name)) { name++; n--; }
-    while (n && isspace((unsigned char)name[n - 1])) n--;
-    const char *dot = (const char *)memchr(name, '.', n);
-    if (dot) return css_layer_id(css_layer_id(parent, name, (size_t)(dot - name)), dot + 1, n - (size_t)(dot - name) - 1);
-    char full[512];
-    const char *pn = parent > 0 ? g_css_layers[parent - 1].name : "";
-    if (n) snprintf(full, sizeof full, "%s.%.*s", pn, (int)n, name);
-    else snprintf(full, sizeof full, "%s.#%d", pn, g_css_layer_count);
-    for (int i = 0; i < g_css_layer_count; i++)
-        if (!strcmp(g_css_layers[i].name, full)) return i + 1;
-    if (g_css_layer_count == CSS_MAX_LAYERS) return parent;
-    int rank = g_css_layer_count + 1;
-    if (parent > 0) {
-        rank = g_css_layers[parent - 1].rank;
-        for (int i = 0; i < g_css_layer_count; i++)
-            if (g_css_layers[i].rank >= rank) g_css_layers[i].rank++;
-        g_css_layers_moved = 1;
-    }
-    char *kept = css_strdup(full);
-    if (!kept) return parent;
-    g_css_layers[g_css_layer_count].name = kept;
-    g_css_layers[g_css_layer_count].rank = rank;
-    return ++g_css_layer_count;
-}
-
-/* The text of one selector while it is parsed; kept at exact size after. */
-typedef struct {
-    CSSSelectorPart parts[CSS_MAX_PARTS];
-    CSSCompound comps[CSS_MAX_COMPOUNDS];
-    int first[CSS_MAX_COMPOUNDS];
-    int nparts;
-    size_t used;
-    bool bad;                            /* unknown syntax or too long: drop the selector */
-    char text[6144];
-} CssSelScratch;
-
-static const char *css_sel_text(CssSelScratch *w, const char *s) {
-    size_t n = strlen(s) + 1;
-    if (w->used + n > sizeof w->text) { w->bad = true; return ""; }
-    char *t = w->text + w->used;
-    memcpy(t, s, n);
-    w->used += n;
-    return t;
+            if      (strcmp(op, "=")  == 0) part->type = CSS_SEL_ATTR_EQ;
+            else if (strcmp(op, "~=") == 0) part->type = CSS_SEL_ATTR_INCLUDES;
+            else if (strcmp(op, "|=") == 0) part->type = CSS_SEL_ATTR_DASH;
+            else if (strcmp(op, "^=") == 0) part->type = CSS_SEL_ATTR_PREFIX;
+            else if (strcmp(op, "$=") == 0) part->type = CSS_SEL_ATTR_SUFFIX;
+            else if (strcmp(op, "*=") == 0) part->type = CSS_SEL_ATTR_SUBSTR;
+            else                            part->type = CSS_SEL_ATTR_EQ;
+        }
+    } else if (isalpha((unsigned char)c) || c == '_' ||
+               (unsigned char)c >= 0x80 || c == '-' || c == '\\') {
+        part->type = CSS_SEL_TYPE;
+        lex_ident(l, part->name, CSS_MAX_STR);
+    } else return 0;              /* not a selector: it must match nothing, not everything */
+    return 1;
 }
 
 static void css_selector_release(CSSSelector *sel) {
@@ -460,187 +551,120 @@ static void css_selector_release(CSSSelector *sel) {
     sel->compound_count = 0;
 }
 
-/* Moves the scratch into one malloc'd block owned by sel. */
-static int css_selector_keep(CSSSelector *sel, CssSelScratch *w, int ncomp) {
-    size_t cn = sizeof(CSSCompound) * (size_t)ncomp, pn = sizeof(CSSSelectorPart) * (size_t)w->nparts;
-    char *block = (char *)malloc(cn + pn + w->used + 1);
-    if (!block) return 0;
-    CSSSelectorPart *parts = (CSSSelectorPart *)(void *)(block + cn);
-    char *text = block + cn + pn;
-    memcpy(block, w->comps, cn);
-    memcpy(parts, w->parts, pn);
-    memcpy(text, w->text, w->used);
-    sel->compounds = (CSSCompound *)(void *)block;
-    for (int i = 0; i < ncomp; i++) sel->compounds[i].parts = parts + w->first[i];
-    for (int i = 0; i < w->nparts; i++) {
-        const char **f[3] = { &parts[i].name, &parts[i].pseudo_arg, &parts[i].attr_val };
-        for (int k = 0; k < 3; k++) {
-            const char *at = *f[k];
-            *f[k] = at >= w->text && at < w->text + sizeof w->text ? text + (at - w->text) : "";
-        }
-    }
-    sel->compound_count = ncomp;
-    return 1;
-}
+/* Brackets around text that came out of a :where() (see css_sel_alt_cb). */
+#define CSS_WHERE_ON  '\x01'
+#define CSS_WHERE_OFF '\x02'
 
-static void parse_selector_part(Lexer *l, CSSSelectorPart *part, CssSelScratch *w) {
-    char name[256] = {0}, val[2048] = {0};
-    memset(part, 0, sizeof *part);
-    part->name = part->pseudo_arg = part->attr_val = "";
-    char c = lex_peek(l);
-
-    if (c == '*') {
-        lex_advance(l);
-        part->type = CSS_SEL_UNIVERSAL;
-        strcpy(name, "*");
-    } else if (c == '.' || c == '#') {
-        lex_advance(l);
-        part->type = c == '.' ? CSS_SEL_CLASS : CSS_SEL_ID;
-        lex_ident(l, name, sizeof name);
-        if (!name[0]) w->bad = true;
-    } else if (c == ':') {
-        lex_advance(l);
-        bool dbl = (lex_peek(l) == ':');
-        if (dbl) lex_advance(l);
-        part->type = dbl ? CSS_SEL_PSEUDO_ELEM : CSS_SEL_PSEUDO_CLASS;
-        lex_ident(l, name, sizeof name);
-        if (!name[0]) w->bad = true;
-        if (lex_peek(l) == '(') {
-            lex_advance(l);
-            if (lex_until(l, val, sizeof val, ")") >= (int)sizeof val - 1) w->bad = true;
-            if (lex_peek(l) == ')') lex_advance(l);
-            part->pseudo_arg = css_sel_text(w, val);
-        }
-    } else if (c == '[') {
-        lex_advance(l);
-        lex_skip_ws(l);
-        if (lex_peek(l) == '*' && lex_peek2(l) == '|') { lex_advance(l); lex_advance(l); }
-        lex_ident(l, name, sizeof name);
-        lex_skip_ws(l);
-        char nc = lex_peek(l);
-        part->type = CSS_SEL_ATTR;
-        if (nc != ']') {
-            char *op = part->attr_op;
-            op[0] = nc;
-            lex_advance(l);
-            if (nc != '=') { op[1] = '='; if (lex_peek(l) != '=') w->bad = true; else lex_advance(l); }
-            lex_skip_ws(l);
-            if (lex_peek(l) == '"' || lex_peek(l) == '\'') lex_string(l, val, sizeof val);
-            else lex_ident(l, val, sizeof val);
-            part->attr_val = css_sel_text(w, val);
-            switch (nc) {
-            case '=': part->type = CSS_SEL_ATTR_EQ; break;
-            case '~': part->type = CSS_SEL_ATTR_INCLUDES; break;
-            case '|': part->type = CSS_SEL_ATTR_DASH; break;
-            case '^': part->type = CSS_SEL_ATTR_PREFIX; break;
-            case '$': part->type = CSS_SEL_ATTR_SUFFIX; break;
-            case '*': part->type = CSS_SEL_ATTR_SUBSTR; break;
-            default:  w->bad = true;
-            }
-            /* the case flag: [type="a" i] */
-            while (!lex_eof(l) && lex_peek(l) != ']' && lex_peek(l) != '{') lex_advance(l);
-        }
-        if (lex_peek(l) == ']') lex_advance(l); else w->bad = true;
-    } else if (isalpha((unsigned char)c) || c == '_' || c == '\\' ||
-               (unsigned char)c >= 0x80 || c == '-') {
-        part->type = CSS_SEL_TYPE;
-        lex_ident(l, name, sizeof name);
-    } else {
-        w->bad = true;
-        lex_advance(l);
-    }
-    part->name = css_sel_text(w, name);
-}
-
-/* css_sel_expand_list() brackets what came out of a :where() with these. */
-#define CSS_ZERO_ON  '\x03'
-#define CSS_ZERO_OFF '\x04'
-
-/* Parse one complex selector (no commas). Returns 0 on empty or on syntax
- * this parser does not know (the selector is dropped, never widened).  The
- * caller owns sel and frees it with css_selector_release(). */
+/* Parse one complex selector (no commas). Returns 0 on empty. */
 static int parse_one_selector(Lexer *l, CSSSelector *sel) {
-    static const CSSSelector none;
-    *sel = none;
-    CssSelScratch *w = (CssSelScratch *)malloc(sizeof *w);
-    if (!w) return 0;
-    w->nparts = 0; w->used = 0; w->bad = false;
-    int ci = 0, zero = 0;
+    memset(sel, 0, sizeof(*sel));
+    int ci = 0, total = 0, where = 0;
+    CSSCompound compounds[CSS_MAX_COMPOUNDS];
+    CSSSelectorPart parts[CSS_MAX_COMPOUNDS * 6 + CSS_MAX_PARTS];
+    char args[2048];
+    size_t args_n = 0;
 
     while (!lex_eof(l)) {
         char c = lex_peek(l);
         /* stop at comma, open brace, or end */
         if (c == ',' || c == '{' || c == ')') break;
-        if (ci == CSS_MAX_COMPOUNDS) { lex_skip_ws(l); c = lex_peek(l); if (!lex_eof(l) && c != ',' && c != '{' && c != ')') w->bad = true; break; }
 
-        CSSCompound *cmp = &w->comps[ci];
+        CSSCompound *cmp = &compounds[ci];
         memset(cmp, 0, sizeof *cmp);
+        cmp->parts = parts + total;
         cmp->combinator = (ci == 0) ? CSS_COMB_NONE : CSS_COMB_DESC;
 
         /* check combinator */
         if (ci > 0) {
-            for (;;) {
-                c = lex_peek(l);
-                if (lex_eof(l)) break;
-                if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f') lex_advance(l);
-                else if (c == CSS_ZERO_ON) { zero++; lex_advance(l); }
-                else if (c == CSS_ZERO_OFF) { zero--; lex_advance(l); }
-                else if (c == '/' && lex_peek2(l) == '*') lex_skip_ws(l);
-                else break;
+            bool had_ws = false;
+            /* skip whitespace, detect combinator chars */
+            while (!lex_eof(l) && (lex_peek(l) == ' ' || lex_peek(l) == '\t' ||
+                   lex_peek(l) == '\r' || lex_peek(l) == '\n')) {
+                had_ws = true;
+                lex_advance(l);
             }
-            if (lex_eof(l) || c == ',' || c == '{' || c == ')') break;
+            c = lex_peek(l);
+            if (c == ',' || c == '{' || c == ')') break;
             if (c == '>') { cmp->combinator = CSS_COMB_CHILD;    lex_advance(l); lex_skip_ws(l); }
             else if (c == '+') { cmp->combinator = CSS_COMB_ADJACENT; lex_advance(l); lex_skip_ws(l); }
             else if (c == '~') { cmp->combinator = CSS_COMB_SIBLING;  lex_advance(l); lex_skip_ws(l); }
+            else if (had_ws) { cmp->combinator = CSS_COMB_DESC; }
         }
 
         /* parse parts of this compound */
-        w->first[ci] = w->nparts;
+        int pi = 0;
         c = lex_peek(l);
         while (!lex_eof(l) && c != ',' && c != '{' && c != ')' &&
-               c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\f' &&
-               c != '>' && c != '+' && c != '~' && !(c == '/' && lex_peek2(l) == '*')) {
-            if (c == CSS_ZERO_ON || c == CSS_ZERO_OFF) {
-                zero += c == CSS_ZERO_ON ? 1 : -1;
+               c != ' ' && c != '\t' && c != '\n' && c != '\r' &&
+               c != '>' && c != '+' && c != '~') {
+            if (c == CSS_WHERE_ON || c == CSS_WHERE_OFF) {
+                where += c == CSS_WHERE_ON ? 1 : -1;
                 lex_advance(l);
-            } else {
-                if (w->nparts == CSS_MAX_PARTS) { w->nparts--; w->bad = true; }
-                CSSSelectorPart *part = &w->parts[w->nparts++];
-                parse_selector_part(l, part, w);
-                part->zero = zero > 0;
+                c = lex_peek(l);
+                continue;
             }
+            if (pi >= CSS_MAX_PARTS || total + pi >= (int)(sizeof parts / sizeof *parts)) goto too_complex;
+            if (!parse_selector_part(l, &cmp->parts[pi], args, sizeof args, &args_n)) goto too_complex;
+            cmp->parts[pi++].no_spec = where > 0;
             c = lex_peek(l);
         }
-        cmp->part_count = w->nparts - w->first[ci];
+        cmp->part_count = pi;
 
         /* compute compound specificity */
         int sa = 0, sb = 0, sc = 0;
-        for (int i = w->first[ci]; i < w->nparts; i++) {
-            if (w->parts[i].zero) continue;
-            switch (w->parts[i].type) {
+        for (int i = 0; i < pi; i++) {
+            switch (cmp->parts[i].type) {
             case CSS_SEL_ID: sa++; break;
-            case CSS_SEL_TYPE: case CSS_SEL_PSEUDO_ELEM: sc++; break;
-            case CSS_SEL_UNIVERSAL: break;
-            default: sb++; break;
+            case CSS_SEL_CLASS: case CSS_SEL_ATTR: case CSS_SEL_ATTR_EQ:
+            case CSS_SEL_ATTR_INCLUDES: case CSS_SEL_ATTR_DASH:
+            case CSS_SEL_ATTR_PREFIX: case CSS_SEL_ATTR_SUFFIX:
+            case CSS_SEL_ATTR_SUBSTR: case CSS_SEL_PSEUDO_CLASS: sb++; break;
+            case CSS_SEL_TYPE: sc++; break;
+            default: break;
             }
         }
         cmp->specificity = (sa << 16) | (sb << 8) | sc;
-        sel->specificity += cmp->specificity;
 
-        if (cmp->part_count == 0) { w->bad = true; break; }   /* "a > > b", "a >" */
-        ci++;
+        if (pi == 0) break;
+        total += pi;
+        if (++ci == CSS_MAX_COMPOUNDS) {
+            lex_skip_ws(l);
+            c = lex_peek(l);
+            if (!lex_eof(l) && c != ',' && c != '{' && c != ')') goto too_complex;
+            break;
+        }
     }
 
-    int ok = ci > 0 && !w->bad;
-    if (w->bad) {
-        /* Consume the rest of this selector so its suffix cannot become a
-         * separate selector with fewer restrictions. */
+    if (ci > 0) {
+        size_t cb = sizeof(CSSCompound) * (size_t)ci, pb = sizeof(CSSSelectorPart) * (size_t)total;
+        char *block = malloc(cb + pb + args_n);
+        if (!block) return 0;
+        memcpy(block, compounds, cb);
+        memcpy(block + cb, parts, pb);
+        memcpy(block + cb + pb, args, args_n);
+        sel->compounds = (CSSCompound *)(void *)block;
+        CSSSelectorPart *kept = (CSSSelectorPart *)(void *)(block + cb);
+        for (int i = 0; i < ci; i++) sel->compounds[i].parts = kept + (compounds[i].parts - parts);
+        for (int i = 0; i < total; i++)
+            if (parts[i].pseudo_arg[0]) kept[i].pseudo_arg = block + cb + pb + (parts[i].pseudo_arg - args);
+            else kept[i].pseudo_arg = "";
+    }
+    sel->compound_count = ci;
+    sel->specificity = calc_specificity(sel);
+    return ci > 0;
+
+too_complex:
+    /* Consume the rest of this selector so its suffix cannot become a
+     * separate selector with fewer restrictions. */
+    {
         char discard[1];
         lex_until(l, discard, sizeof discard, ",{)");
+        while (lex_peek(l) == ')' && !lex_eof(l)) {
+            lex_advance(l);
+            lex_until(l, discard, sizeof discard, ",{)");
+        }
     }
-    if (ok) ok = css_selector_keep(sel, w, ci);
-    free(w);
-    return ok;
+    return 0;
 }
 
 /* The next free selector / declaration of a rule, grown on demand (NULL
@@ -705,7 +729,8 @@ static size_t css_sel_match(const char *s, size_t n, size_t i) {
     int depth = 0;
     for (; i < n; i++) {
         char c = s[i];
-        if (c == '"' || c == '\'') { char q = c; for (i++; i < n && s[i] != q; i++) if (s[i] == '\\') i++; }
+        if (c == '\\') i += css_escape(s, n, i, NULL, NULL) - 1;
+        else if (c == '"' || c == '\'') { char q = c; for (i++; i < n && s[i] != q; i++) if (s[i] == '\\') i++; }
         else if (c == '(' || c == '[') depth++;
         else if ((c == ')' || c == ']') && --depth == 0) return i;
     }
@@ -716,6 +741,7 @@ static size_t css_sel_match(const char *s, size_t n, size_t i) {
 static void css_sel_split(const char *s, size_t n, void (*fn)(const char *, size_t, void *), void *user) {
     size_t start = 0;
     for (size_t i = 0; i <= n; i++) {
+        if (i < n && s[i] == '\\') { i += css_escape(s, n, i, NULL, NULL) - 1; continue; }
         if (i < n && (s[i] == '(' || s[i] == '[')) { i = css_sel_match(s, n, i); continue; }
         if (i < n && (s[i] == '"' || s[i] == '\'')) { char q = s[i]; for (i++; i < n && s[i] != q; i++) if (s[i] == '\\') i++; continue; }
         if (i == n || s[i] == ',') {
@@ -736,6 +762,7 @@ static int css_sel_is_ident_start(char c) {
 static size_t css_sel_last_compound(const char *s, size_t n) {
     size_t cs = 0;
     for (size_t i = 0; i < n; i++) {
+        if (s[i] == '\\') { i += css_escape(s, n, i, NULL, NULL) - 1; continue; }
         if (s[i] == '(' || s[i] == '[') { i = css_sel_match(s, n, i); continue; }
         if (isspace((unsigned char)s[i]) || s[i] == '>' || s[i] == '+' || s[i] == '~') cs = i + 1;
     }
@@ -747,8 +774,9 @@ static size_t css_sel_type_len(const char *s, size_t n) {
     if (!n || !css_sel_is_ident_start(s[0])) return 0;
     if (s[0] == '*') return 1;
     size_t i = 0;
-    while (i < n && (isalnum((unsigned char)s[i]) || s[i] == '-' || s[i] == '_' || (unsigned char)s[i] >= 0x80)) i++;
-    return i;
+    while (i < n && (isalnum((unsigned char)s[i]) || s[i] == '-' || s[i] == '_' || s[i] == '\\' || (unsigned char)s[i] >= 0x80))
+        i += s[i] == '\\' ? css_escape(s, n, i, NULL, NULL) : 1;
+    return i < n ? i : n;
 }
 
 static int css_sel_starts_ci(const char *s, const char *lit) { return css_strncasecmp(s, lit, strlen(lit)) == 0; }
@@ -760,16 +788,15 @@ static size_t css_sel_group_pseudo(const char *s) {
     return 0;
 }
 
-typedef struct { const char *prefix; size_t plen; const char *suffix; size_t slen; CssSelBuf *out; int depth, where; } CssSelAlt;
+typedef struct { const char *prefix; size_t plen; const char *suffix; size_t slen; CssSelBuf *out; int depth; int where; } CssSelAlt;
 static void css_sel_expand_one(const char *s, size_t n, CssSelBuf *out, int depth);
 
-/* A piece of an alternative; what comes out of :where() is marked. */
-static void css_sel_put_alt(const CssSelAlt *a, CssSelBuf *r, const char *s, size_t n) {
-    static const char on[1] = { '\x03' }, off[1] = { '\x04' };
+/* Text from inside a :where() keeps a bracket around it: it adds no specificity. */
+static void css_sel_put_alt(CssSelBuf *b, const char *s, size_t n, int where) {
     if (!n) return;
-    if (a->where) css_selbuf_put(r, on, 1);
-    css_selbuf_put(r, s, n);
-    if (a->where) css_selbuf_put(r, off, 1);
+    if (where) css_selbuf_put(b, "\x01", 1);
+    css_selbuf_put(b, s, n);
+    if (where) css_selbuf_put(b, "\x02", 1);
 }
 
 static void css_sel_alt_cb(const char *alt, size_t an, void *user) {
@@ -782,15 +809,20 @@ static void css_sel_alt_cb(const char *alt, size_t an, void *user) {
     size_t tp = css_sel_type_len(pc, pcn), ta = css_sel_type_len(alt + ac, an - ac);
     CssSelBuf r = {0};
     css_selbuf_put(&r, a->prefix, cs);                 /* everything before the compound */
-    css_sel_put_alt(a, &r, alt, ac);                   /* the alternative's ancestors */
+    if (ac) {                                          /* the alternative's ancestors */
+        size_t an_end = ac;                            /* without the combinator after them */
+        while (an_end && (isspace((unsigned char)alt[an_end - 1]) || strchr(">+~", alt[an_end - 1]))) an_end--;
+        css_sel_put_alt(&r, alt, an_end, a->where);
+        css_selbuf_put(&r, alt + an_end, ac - an_end);
+    }
     if (tp && ta) {
-        if (pc[0] == '*') { css_sel_put_alt(a, &r, alt + ac, ta); }
+        if (pc[0] == '*') { css_selbuf_put(&r, alt + ac, ta); }
         else if (alt[ac] == '*' || (tp == ta && !css_strncasecmp(pc, alt + ac, tp))) { css_selbuf_put(&r, pc, tp); }
         else { free(r.p); return; }                // div:is(p) can match nothing
     } else if (tp) css_selbuf_put(&r, pc, tp);
-    else if (ta) css_sel_put_alt(a, &r, alt + ac, ta);
+    else if (ta) css_selbuf_put(&r, alt + ac, ta);
     css_selbuf_put(&r, pc + tp, pcn - tp);
-    css_sel_put_alt(a, &r, alt + ac + ta, an - ac - ta);
+    css_sel_put_alt(&r, alt + ac + ta, an - ac - ta, a->where);
     css_selbuf_put(&r, a->suffix, a->slen);
     if (r.p) css_sel_expand_one(r.p, r.n, a->out, a->depth + 1);
     free(r.p);
@@ -804,6 +836,7 @@ static void css_sel_not_cb(const char *alt, size_t an, void *user) {
 /* One complex selector -> its plain forms, appended to out (comma separated). */
 static void css_sel_expand_one(const char *s, size_t n, CssSelBuf *out, int depth) {
     for (size_t i = 0; i < n && depth < 8; i++) {
+        if (s[i] == '\\') { i += css_escape(s, n, i, NULL, NULL) - 1; continue; }
         if (s[i] == '[') { i = css_sel_match(s, n, i); continue; }
         if (s[i] == '"' || s[i] == '\'') { char q = s[i]; for (i++; i < n && s[i] != q; i++) if (s[i] == '\\') i++; continue; }
         if (s[i] != ':') continue;
@@ -815,18 +848,12 @@ static void css_sel_expand_one(const char *s, size_t n, CssSelBuf *out, int dept
             css_sel_split(s + i + gl, close - i - gl, css_sel_alt_cb, &a);
             return;
         }
-        if (css_sel_starts_ci(s + i, ":has(") || css_sel_starts_ci(s + i, ":nth-") || css_sel_starts_ci(s + i, ":host")) {
-            const char *open = (const char *)memchr(s + i, '(', n - i);     /* its argument is matched as it is */
-            if (!open) break;
-            i = css_sel_match(s, n, (size_t)(open - s));
-            continue;
-        }
         if (css_sel_starts_ci(s + i, ":not(")) {
             size_t close = css_sel_match(s, n, i + 4);
             if (close >= n) break;
             const char *arg = s + i + 5; size_t an = close - i - 5;
             int has_comma = 0;
-            for (size_t k = 0; k < an; k++) { if (arg[k] == '(' || arg[k] == '[') { k = css_sel_match(arg, an, k); continue; } if (arg[k] == ',') has_comma = 1; }
+            for (size_t k = 0; k < an; k++) { if (arg[k] == '(' || arg[k] == '[') { k = css_sel_match(arg, an, k); continue; } if (arg[k] == '\\') k++; else if (arg[k] == ',') has_comma = 1; }
             if (has_comma) {
                 CssSelBuf r = {0};
                 css_selbuf_put(&r, s, i);
@@ -837,7 +864,13 @@ static void css_sel_expand_one(const char *s, size_t n, CssSelBuf *out, int dept
                 return;
             }
             i = close;
+            continue;
         }
+        /* :has(...), :nth-child(... of S): lists inside stay as written, the
+         * matcher takes them whole */
+        size_t k = i + 1;
+        while (k < n && (isalpha((unsigned char)s[k]) || s[k] == '-')) k++;
+        if (k < n && k > i + 1 && s[k] == '(') i = css_sel_match(s, n, k);
     }
     if (out->n) css_selbuf_put(out, ", ", 2);
     css_selbuf_put(out, s, n);
@@ -848,7 +881,8 @@ static void css_sel_expand_cb(const char *sel, size_t n, void *user) { css_sel_e
 /* Whether a selector list needs the rewrite at all. */
 static int css_sel_needs_expansion(const char *s, size_t n) {
     for (size_t i = 0; i + 4 < n; i++) {
-        if (s[i] != ':') continue;
+        if (s[i] == '\\') i++;
+        if (s[i] != ':' || (i && s[i - 1] == '\\')) continue;
         if (css_sel_group_pseudo(s + i)) return 1;
         if (css_sel_starts_ci(s + i, ":not(")) {
             size_t close = css_sel_match(s, n, i + 4);
@@ -983,12 +1017,162 @@ static void parse_declaration(Lexer *l, CSSDeclaration *decl) {
     if (strstr(decl->value, "var(")) decl->variable_source = css_strdup(decl->value);
 }
 
+/* ── What surrounds the rule being parsed ────────────────────────────── */
+
+static struct {
+    CSSStyleSheet *sheet;
+    char media[CSS_MAX_VALUE];      /* the enclosing @media conditions, combined */
+    char container[CSS_MAX_VALUE];
+    char layer[CSS_MAX_STR * 2];
+    int layer_id, container_id, media_id;
+} g_css_ctx;
+
+static int css_context_id(char kind, const char *text) {
+    CSSStyleSheet *sheet = g_css_ctx.sheet;
+    if (!sheet || !*text) return 0;
+    for (int i = sheet->context_count; i-- > 0; )
+        if (sheet->context[i].kind == kind && !strcmp(sheet->context[i].text, text)) return i + 1;
+    if (sheet->context_count == sheet->context_cap) {
+        int cap = sheet->context_cap ? sheet->context_cap * 2 : 8;
+        void *grown = realloc(sheet->context, (size_t)cap * sizeof *sheet->context);
+        if (!grown) return 0;
+        sheet->context = grown;
+        sheet->context_cap = cap;
+    }
+    char *copy = css_strdup(text);
+    if (!copy) return 0;
+    sheet->context[sheet->context_count].text = copy;
+    sheet->context[sheet->context_count].kind = kind;
+    return ++sheet->context_count;
+}
+
+static void css_context_stamp(CSSRule *rule) {
+    rule->layer = g_css_ctx.layer_id;
+    rule->container = g_css_ctx.container_id;
+    rule->media = g_css_ctx.media_id;
+}
+
+/* The outer and the inner media query list, both of which must hold: every
+ * pairing of their alternatives. */
+static void css_media_and(const char *outer, const char *inner, char *out, size_t cap) {
+    size_t o = 0;
+    out[0] = '\0';
+    if (!*outer || !*inner) { snprintf(out, cap, "%s%s", outer, inner); return; }
+    for (const char *a = outer; *a; ) {
+        size_t an = strcspn(a, ",");
+        for (const char *b = inner; *b; ) {
+            size_t bn = strcspn(b, ",");
+            int w = snprintf(out + o, cap - o, "%s%.*s and %.*s", o ? ", " : "", (int)an, a, (int)bn, b);
+            if (w < 0 || (size_t)w >= cap - o) { out[o] = '\0'; return; }
+            o += (size_t)w;
+            b += bn + (b[bn] == ',');
+        }
+        a += an + (a[an] == ',');
+    }
+}
+
+/* Enters `name` (NULL or "": an anonymous layer) below the current one. */
+static void css_layer_enter(const char *name) {
+    static unsigned anonymous;
+    size_t n = strlen(g_css_ctx.layer);
+    char one[CSS_MAX_STR];
+    if (!name || !*name) { snprintf(one, sizeof one, "\x01%u", ++anonymous); name = one; }
+    snprintf(g_css_ctx.layer + n, sizeof g_css_ctx.layer - n, "%s%s", n ? "." : "", name);
+    g_css_ctx.layer_id = css_context_id('l', g_css_ctx.layer);
+}
+
+/* `@layer a, b.c;` fixes the order of layers that may be filled in later. */
+static void css_layer_statement(char *names) {
+    for (char *one = strtok(names, ","); one; one = strtok(NULL, ",")) {
+        char saved[sizeof g_css_ctx.layer];
+        int id = g_css_ctx.layer_id;
+        memcpy(saved, g_css_ctx.layer, sizeof saved);
+        str_trim(one);
+        if (*one) css_layer_enter(one);
+        memcpy(g_css_ctx.layer, saved, sizeof saved);
+        g_css_ctx.layer_id = id;
+    }
+}
+
+static void css_container_enter(const char *cond) {
+    size_t n = strlen(g_css_ctx.container);
+    snprintf(g_css_ctx.container + n, sizeof g_css_ctx.container - n, "%s%s", n ? "\x1f" : "", cond);
+    g_css_ctx.container_id = css_context_id('c', g_css_ctx.container);
+}
+
+/* ── @supports ───────────────────────────────────────────────────────── */
+
+/* One (property: value) test.  Declarations count as supported unless they are
+ * known not to be: other engines' prefixes, and newer features whose fallback
+ * is the better choice for a renderer that ignores them. */
+static bool css_supports_decl(const char *s, size_t n) {
+    static const char *const no[] = {
+        "-moz-", "-ms-", "-webkit-touch-callout", "-webkit-hyphens", "-apple-", "anchor-name", "position-anchor",
+        "position-area", "position-try", "anchor(", "animation-timeline", "view-timeline", "scroll-timeline",
+        "interpolate-size", "margin-trim", "subgrid", "rgb(from", "hsl(from", "oklch(from", "field-sizing",
+        "corner-shape", "masonry", "text-box", "calc-size", "reading-flow", "paint(", "initial-letter", NULL };
+    char t[256];
+    if (n >= sizeof t) n = sizeof t - 1;
+    for (size_t i = 0; i < n; i++) t[i] = (char)tolower((unsigned char)s[i]);
+    t[n] = '\0';
+    for (int i = 0; no[i]; i++) if (strstr(t, no[i])) return false;
+    return strchr(t, ':') != NULL;
+}
+
+/* condition: [not] in-parens [and|or in-parens]* */
+static bool css_supports(const char *s, size_t n) {
+    size_t i = 0;
+    bool value = true, first = true, any = false;
+    char op = 'a';
+    while (i < n) {
+        while (i < n && isspace((unsigned char)s[i])) i++;
+        if (i >= n) break;
+        bool negate = false, one;
+        if (n - i > 3 && css_starts_with_ci(s + i, "not") && (isspace((unsigned char)s[i + 3]) || s[i + 3] == '(')) {
+            negate = true;
+            i += 3;
+            while (i < n && isspace((unsigned char)s[i])) i++;
+        } else if (!first && n - i > 3 && css_starts_with_ci(s + i, "and")) { op = 'a'; i += 3; continue; }
+        else if (!first && n - i > 2 && css_starts_with_ci(s + i, "or")) { op = 'o'; i += 2; continue; }
+        size_t id = i;
+        while (i < n && s[i] != '(' && !isspace((unsigned char)s[i])) i++;
+        if (i >= n || s[i] != '(') return any && value;
+        bool fn = i > id;                              /* selector(...), font-tech(...) */
+        size_t open = i, depth = 0;
+        for (; i < n; i++) {
+            if (s[i] == '(') depth++;
+            else if (s[i] == ')' && --depth == 0) break;
+        }
+        const char *in = s + open + 1;
+        size_t len = i - open - 1;
+        if (i < n) i++;
+        if (fn) one = css_starts_with_ci(s + id, "selector");
+        else {
+            size_t k = 0;
+            while (k < len && isspace((unsigned char)in[k])) k++;
+            bool nested = k < len && (in[k] == '(' || (len - k > 3 && css_starts_with_ci(in + k, "not") &&
+                                                       (in[k + 3] == ' ' || in[k + 3] == '(')));
+            one = nested ? css_supports(in, len) : css_supports_decl(in, len);
+        }
+        if (negate) one = !one;
+        value = first ? one : op == 'a' ? value && one : value || one;
+        first = false;
+        any = true;
+    }
+    return any && value;
+}
+
 /* Rules nested in a rule's block (`.a { &:hover {..} .b {..} }`) are collected
  * here while the block is parsed and added after their parent, in order. */
-typedef struct { CSSRule rule; char *text; char *media; } NestItem;   /* media: the @media it sits in, or NULL */
+typedef struct { CSSRule rule; char *text; } NestItem;
 typedef struct { NestItem *items; int n, cap; } NestList;
 static NestList *g_nest_list;
-static const char *g_nest_media;      /* the condition around the block being parsed */
+
+static void nest_release(NestList *nl) {
+    for (int i = 0; i < nl->n; i++) { css_rule_release(&nl->items[i].rule); free(nl->items[i].text); }
+    free(nl->items);
+    nl->items = NULL; nl->n = nl->cap = 0;
+}
 
 /* Whether the item at the lexer starts a nested rule: a '{' comes before any
  * ';' or '}' at the top level. */
@@ -996,6 +1180,7 @@ static int looks_nested(const Lexer *l) {
     if (l->src[l->pos] == '-' && l->pos + 1 < l->len && l->src[l->pos + 1] == '-') return 0;
     for (size_t i = l->pos; i < l->len; i++) {
         char c = l->src[i];
+        if (c == '\\') { i++; continue; }
         if (c == '(' || c == '[') { i = css_sel_match(l->src, l->len, i); continue; }
         if (c == '"' || c == '\'') { char q = c; for (i++; i < l->len && l->src[i] != q; i++) if (l->src[i] == '\\') i++; continue; }
         if (c == '{') return 1;
@@ -1004,73 +1189,58 @@ static int looks_nested(const Lexer *l) {
     return 0;
 }
 
-static int css_supports(const char *cond);
-static char *css_media_join(const char *outer, const char *inner);
-static int css_container_media(const char *prelude, char *out, size_t cap);
-
-/* A conditional group inside a style rule: its declarations and rules are the
- * enclosing rule's, under one more condition.  0 = the block does not apply. */
-static int nested_condition(const char *s, size_t n, char **media) {
-    char text[CSS_MAX_VALUE], conv[CSS_MAX_VALUE];
-    size_t k = 1;
-    while (k < n && (isalnum((unsigned char)s[k]) || s[k] == '-')) k++;
-    size_t kw = k - 1;
-    snprintf(text, sizeof text, "%.*s", (int)(n - k), s + k);
-    str_trim(text);
-    if (kw == 5 && css_sel_starts_ci(s, "@media")) { *media = css_media_join(g_nest_media, text); return *media != NULL; }
-    if (kw == 9 && css_sel_starts_ci(s, "@container")) {
-        if (!css_container_media(text, conv, sizeof conv)) return 0;
-        *media = css_media_join(g_nest_media, conv);
-        return *media != NULL;
-    }
-    if (kw == 8 && css_sel_starts_ci(s, "@supports")) { if (!css_supports(text)) return 0; }
-    else if (!(kw == 5 && css_sel_starts_ci(s, "@layer"))) return 0;
-    *media = g_nest_media ? css_strdup(g_nest_media) : NULL;
-    return 1;
-}
-
 static void parse_nested_rule(Lexer *l, CSSRule *parent, CSSCallbacks *cb) {
     size_t start = l->pos;
     while (!lex_eof(l) && lex_peek(l) != '{') lex_advance(l);
     size_t end = l->pos;
-    char *media = NULL;
     if (!parent->sel_src) { skip_block(l); return; }
     CssSelBuf out = {0};
     if (l->src[start] == '@') {
-        if (!nested_condition(l->src + start, end - start, &media)) { skip_block(l); return; }
-        css_selbuf_put(&out, parent->sel_src, parent->sel_len);
+        /* `@media (...) { declarations }`: the parent's selectors under a condition */
+        char kw[32] = {0}, cond[CSS_MAX_VALUE];
+        size_t k = start + 1, w = 0;
+        while (k < end && w + 1 < sizeof kw && (isalpha((unsigned char)l->src[k]) || l->src[k] == '-')) kw[w++] = l->src[k++];
+        snprintf(cond, sizeof cond, "%.*s", (int)(end - k), l->src + k);
+        str_trim(cond);
+        if (css_starts_with_ci(kw, "media")) {
+            char both[CSS_MAX_VALUE];
+            css_media_and(g_css_ctx.media, cond, both, sizeof both);
+            memcpy(g_css_ctx.media, both, sizeof both);
+            g_css_ctx.media_id = css_context_id('m', both);
+        } else if (css_starts_with_ci(kw, "layer")) css_layer_enter(cond);
+        else if (css_starts_with_ci(kw, "container")) css_container_enter(cond);
+        else if (!css_starts_with_ci(kw, "supports") || !css_supports(cond, strlen(cond))) { skip_block(l); return; }
+        out.p = (char *)malloc(parent->sel_len + 1);
+        if (!out.p) { skip_block(l); return; }
+        memcpy(out.p, parent->sel_src, parent->sel_len);
+        out.p[parent->sel_len] = '\0';
+        out.n = parent->sel_len;
     } else {
-        if (g_nest_media) media = css_strdup(g_nest_media);
         CssSelNestC c = { parent->sel_src, parent->sel_len, &out };
         css_sel_split(l->src + start, end - start, css_sel_nest_child_cb, &c);
     }
+    if (!out.p) { skip_block(l); return; }
     NestList *nl = g_nest_list;
-    if (nl->n == nl->cap && out.p) {
-        int cap = nl->cap ? nl->cap * 2 : 4;
-        NestItem *g = realloc(nl->items, (size_t)cap * sizeof *g);
-        if (!g) { free(out.p); out.p = NULL; }
-        else { nl->items = g; nl->cap = cap; }
-    }
-    if (!out.p) { free(media); skip_block(l); return; }
-    /* Its place comes before the rules nested in it. */
-    int at = nl->n++;
     CSSRule child;
     memset(&child, 0, sizeof child);
-    nl->items[at].rule = child;
-    nl->items[at].text = out.p;
-    nl->items[at].media = media;
+    css_context_stamp(&child);
     child.sel_src = out.p;
     child.sel_len = out.n;
     char *ex = css_sel_expand_list(out.p, out.n);
     parse_selector_list_text(ex, strlen(ex), &child);
     free(ex);
-    const char *saved = g_nest_media;
-    g_nest_media = media;
     parse_rule_block(l, &child, cb);
-    g_nest_media = saved;
     for (int i = 0; i < child.selector_count; i++)
         if (child.selectors[i].specificity > child.specificity) child.specificity = child.selectors[i].specificity;
-    nl->items[at].rule = child;
+    if (nl->n == nl->cap) {
+        int cap = nl->cap ? nl->cap * 2 : 4;
+        NestItem *g = realloc(nl->items, (size_t)cap * sizeof *g);
+        if (!g) { css_rule_release(&child); free(out.p); return; }
+        nl->items = g; nl->cap = cap;
+    }
+    nl->items[nl->n].rule = child;
+    nl->items[nl->n].text = out.p;
+    nl->n++;
 }
 
 static void parse_rule_block(Lexer *l, CSSRule *rule, CSSCallbacks *cb) {
@@ -1084,7 +1254,17 @@ static void parse_rule_block(Lexer *l, CSSRule *rule, CSSCallbacks *cb) {
         if (c == ';') { lex_advance(l); continue; }
         if (c == '\0') break;
 
-        if (g_nest_list && looks_nested(l)) { parse_nested_rule(l, rule, cb); continue; }
+        if (g_nest_list && looks_nested(l)) {
+            if (c == '@') {
+                void *saved = malloc(sizeof g_css_ctx);
+                if (!saved) { skip_block(l); continue; }
+                memcpy(saved, &g_css_ctx, sizeof g_css_ctx);
+                parse_nested_rule(l, rule, cb);
+                memcpy(&g_css_ctx, saved, sizeof g_css_ctx);
+                free(saved);
+            } else parse_nested_rule(l, rule, cb);
+            continue;
+        }
 
         CSSDeclaration *d = rule_decl_slot(rule);
         if (d) {
@@ -1109,11 +1289,6 @@ static void parse_rule_block(Lexer *l, CSSRule *rule, CSSCallbacks *cb) {
         }
         lex_skip_ws(l);
         if (lex_peek(l) == ';') lex_advance(l);
-    }
-    /* Sheets hold thousands of short rules: give the spare slots back. */
-    if (rule->decl_count && rule->decl_count < rule->decl_cap) {
-        CSSDeclaration *g = realloc(rule->decls, (size_t)rule->decl_count * sizeof *g);
-        if (g) { rule->decls = g; rule->decl_cap = rule->decl_count; }
     }
 }
 
@@ -1157,7 +1332,7 @@ static void skip_block(Lexer *l) {
 
 static int nested_rules_push(CSSAtRule *at, const CSSRule *rule) {
     if (at->nested_rule_count >= at->nested_rule_cap) {
-        int next = at->nested_rule_cap ? at->nested_rule_cap * 2 : 2;
+        int next = at->nested_rule_cap ? at->nested_rule_cap + 4 : 4;
         CSSRule *grown = realloc(at->nested_rules, (size_t)next * sizeof(CSSRule));
         if (!grown) return 0;
         at->nested_rules = grown;
@@ -1193,109 +1368,116 @@ static void sheet_add_at(CSSStyleSheet *sheet, const CSSAtRule *at) {
 
 static void parse_stylesheet_inner(Lexer *l, CSSStyleSheet *sheet, CSSCallbacks *cb, int in_block);
 
-/* The @media group rules are being added to (NULL outside one).  Groups are
- * flattened: a nested one is an at-rule of its own whose prelude is
- * "outer && inner", all of which have to match. */
-static CSSAtRule *g_css_group;
+static void parse_cond_group(Lexer *l, CSSStyleSheet *sheet, CSSCallbacks *cb, CSSAtRuleType type);
 
-static char *css_media_join(const char *outer, const char *inner) {
-    size_t n = (outer ? strlen(outer) + 4 : 0) + strlen(inner) + 1;
-    char *r = (char *)malloc(n);
-    if (r) snprintf(r, n, "%s%s%s", outer ? outer : "", outer ? " && " : "", inner);
-    return r;
+/* The rules of a conditional group, up to its '}'.  @layer and @container
+ * blocks inside only change the context of the rules they hold. */
+static void parse_cond_body(Lexer *l, CSSStyleSheet *sheet, CSSCallbacks *cb, CSSAtRule *at) {
+        while (!lex_eof(l)) {
+            lex_skip_ws(l);
+            char c = lex_peek(l);
+            if (c == '}') { lex_advance(l); break; }
+            if (c == '@') {
+                size_t start = l->pos;
+                lex_advance(l);
+                char kw[128] = {0};
+                lex_ident(l, kw, 128);
+                lex_skip_ws(l);
+                CSSAtRuleType t = classify_at(kw);
+                if (t == CSS_AT_MEDIA || t == CSS_AT_SUPPORTS) {
+                    parse_cond_group(l, sheet, cb, t);
+                    continue;
+                }
+                char prelude[CSS_MAX_VALUE] = {0};
+                lex_until(l, prelude, CSS_MAX_VALUE, ";{");
+                str_trim(prelude);
+                bool layer = css_starts_with_ci(kw, "layer");
+                if (lex_peek(l) == ';') {
+                    lex_advance(l);
+                    if (layer) css_layer_statement(prelude);
+                } else if (lex_peek(l) == '{' && (layer || css_starts_with_ci(kw, "container"))) {
+                    void *saved = malloc(sizeof g_css_ctx);
+                    if (!saved) { skip_block(l); continue; }
+                    memcpy(saved, &g_css_ctx, sizeof g_css_ctx);
+                    if (layer) css_layer_enter(prelude); else css_container_enter(prelude);
+                    lex_advance(l);
+                    parse_cond_body(l, sheet, cb, at);
+                    memcpy(&g_css_ctx, saved, sizeof g_css_ctx);
+                    free(saved);
+                } else {
+                    skip_block(l);
+                    if (t == CSS_AT_KEYFRAMES || t == CSS_AT_FONT_FACE) {          /* parsed on its own, as at the top level */
+                        Lexer one = *l;
+                        one.pos = start;
+                        one.len = l->pos;
+                        parse_stylesheet_inner(&one, sheet, cb, 0);
+                    }
+                }
+                continue;
+            }
+            CSSRule *inner = calloc(1, sizeof(*inner));
+            if (!inner) return;
+            css_context_stamp(inner);
+            parse_selector_list(l, inner);
+            lex_skip_ws(l);
+            if (lex_peek(l) == '{') {
+                NestList nest = {0};
+                NestList *saved_nest = g_nest_list;
+                g_nest_list = &nest;
+                parse_rule_block(l, inner, NULL);
+                g_nest_list = saved_nest;
+                inner->source_order = sheet->next_source_order++;
+                if (!nested_rules_push(at, inner)) { css_rule_release(inner); free(inner); nest_release(&nest); return; }
+                for (int ni = 0; ni < nest.n; ni++) {
+                    CSSRule *nr = &nest.items[ni].rule;
+                    nr->source_order = sheet->next_source_order++;
+                    if (nr->selector_count > 0 && nr->decl_count > 0 && nested_rules_push(at, nr)) { }
+                    else css_rule_release(nr);
+                    free(nest.items[ni].text);
+                }
+                free(nest.items);
+            } else {
+                size_t before = l->pos;
+                while (!lex_eof(l) && lex_peek(l) != '}' && lex_peek(l) != '{' && lex_peek(l) != ';')
+                    lex_advance(l);
+                if (lex_peek(l) == ';') lex_advance(l);
+                if (l->pos == before && !lex_eof(l) && lex_peek(l) != '}') lex_advance(l);
+                css_rule_release(inner);
+            }
+            free(inner);
+        }
 }
 
-/* Container size queries are answered with the viewport's size: "name
- * (width<=500px)" -> "(width<=500px)".  0: a style() query, never true. */
-static int css_container_media(const char *p, char *out, size_t cap) {
-    if (strstr(p, "style(") || strstr(p, "scroll-state(")) return 0;
-    while (*p && *p != '(' && !(css_starts_with_ci(p, "not") && (p[3] == ' ' || p[3] == '('))) {
-        while (*p && !isspace((unsigned char)*p) && *p != '(') p++;     /* the container's name */
-        while (isspace((unsigned char)*p)) p++;
-    }
-    snprintf(out, cap, "%s", p);
-    return out[0] != '\0';
-}
-
-/* Whether the engine has what one @supports test asks for. */
-static int css_supports_test(const char *s, size_t n) {
-    static const char *const missing[] = { "subgrid", "masonry", "animation-timeline", "view-timeline", "scroll-timeline",
-        "anchor-name", "position-anchor", "position-area", "anchor(", "view-transition", "interpolate-size", "field-sizing",
-        "text-box", "corner-shape", "-moz-", "-ms-", "-webkit-touch-callout", "-webkit-hyphens", "-webkit-app-region",
-        "-apple-", "::scroll-", "::view-transition", "sibling-index", "offset-path", "initial-letter", "reading-flow", NULL };
-    char t[256];
-    if (n >= sizeof t) n = sizeof t - 1;
-    for (size_t i = 0; i < n; i++) t[i] = (char)tolower((unsigned char)s[i]);
-    t[n] = '\0';
-    for (int i = 0; missing[i]; i++) if (strstr(t, missing[i])) return 0;
-    return 1;
-}
-
-static int css_supports_n(const char *s, size_t n) {
-    int value = 1, op = 0, negate = 0;           /* op: 0 first, 1 and, 2 or */
-    for (size_t i = 0; i < n; ) {
-        if (isspace((unsigned char)s[i])) { i++; continue; }
-        size_t w = i;
-        while (w < n && (isalnum((unsigned char)s[w]) || s[w] == '-')) w++;
-        size_t wl = w - i;
-        if (wl == 3 && !css_strncasecmp(s + i, "not", 3)) { negate = !negate; i = w; continue; }
-        if (wl == 3 && !css_strncasecmp(s + i, "and", 3)) { op = 1; i = w; continue; }
-        if (wl == 2 && !css_strncasecmp(s + i, "or", 2)) { op = 2; i = w; continue; }
-        if (w >= n || s[w] != '(') return 1;     /* not a condition: assume yes */
-        size_t close = css_sel_match(s, n, w);
-        const char *in = s + w + 1;
-        size_t len = close > w ? close - w - 1 : 0;
-        while (len && isspace((unsigned char)*in)) { in++; len--; }
-        /* a nested condition starts with a parenthesis or `not`; the rest are
-         * declarations, or selector() / font-tech() ... */
-        int group = !wl && len && (*in == '(' || (len > 4 && !css_strncasecmp(in, "not", 3) && !isalnum((unsigned char)in[3]) && in[3] != '-'));
-        int v = group ? css_supports_n(in, len) : css_supports_test(in, len);
-        if (negate) v = !v;
-        negate = 0;
-        value = op == 1 ? value && v : op == 2 ? value || v : v;
-        i = close + 1;
-    }
-    return value;
-}
-static int css_supports(const char *cond) { return css_supports_n(cond, strlen(cond)); }
-
-/* The body of a conditional group, from its '{'. */
-static void parse_group_body(Lexer *l, CSSStyleSheet *sheet, CSSCallbacks *cb) {
-    lex_skip_ws(l);
-    if (lex_peek(l) != '{') return;
-    lex_advance(l);
-    parse_stylesheet_inner(l, sheet, cb, 1);     /* stops at the matching '}' */
-}
-
-/* @media prelude { rules } */
-static void parse_media_group(Lexer *l, CSSStyleSheet *sheet, CSSCallbacks *cb, const char *media) {
+/* @media / @supports { rules }.  Nested conditional groups are flattened: the
+ * inner group is emitted as its own at-rule whose prelude carries the outer
+ * media conditions too; an @supports that does not hold drops its block. */
+static void parse_cond_group(Lexer *l, CSSStyleSheet *sheet, CSSCallbacks *cb, CSSAtRuleType type)
+{
     CSSAtRule at = {0};
-    at.type = CSS_AT_MEDIA;
-    snprintf(at.prelude, CSS_MAX_VALUE, "%s%s%s", g_css_group ? g_css_group->prelude : "",
-             g_css_group ? " && " : "", media);
-    CSSAtRule *outer = g_css_group;
-    g_css_group = &at;
-    parse_group_body(l, sheet, cb);
-    g_css_group = outer;
+    at.type = type;
+    char tmp[CSS_MAX_VALUE] = {0};
+    lex_until(l, tmp, CSS_MAX_VALUE, "{");
+    str_trim(tmp);
+    lex_skip_ws(l);
+    if (type == CSS_AT_SUPPORTS && !css_supports(tmp, strlen(tmp))) {
+        if (lex_peek(l) == '{') skip_block(l);
+        return;
+    }
+    char *outer = css_strdup(g_css_ctx.media);
+    if (!outer) return;
+    if (type == CSS_AT_MEDIA) css_media_and(outer, tmp, at.prelude, CSS_MAX_VALUE);
+    else if (*outer) { at.type = CSS_AT_MEDIA; snprintf(at.prelude, CSS_MAX_VALUE, "%s", outer); }
+    else snprintf(at.prelude, CSS_MAX_VALUE, "%s", tmp);
+    if (at.type == CSS_AT_MEDIA) snprintf(g_css_ctx.media, sizeof g_css_ctx.media, "%s", at.prelude);
+    if (lex_peek(l) == '{') {
+        lex_advance(l);
+        parse_cond_body(l, sheet, cb, &at);
+    }
+    snprintf(g_css_ctx.media, sizeof g_css_ctx.media, "%s", outer);
+    free(outer);
     if (cb && cb->on_at_rule) cb->on_at_rule(cb->user_data, &at);
     sheet_add_at(sheet, &at);
 }
-
-/* A finished rule goes to the group it is in; media: a condition of its own. */
-static void css_emit_rule(CSSStyleSheet *sheet, CSSRule *rule, const char *media) {
-    rule->layer = g_css_layer_cur;
-    rule->sel_src = NULL;
-    if (!g_css_group && !media) { sheet_add_rule(sheet, rule); return; }
-    rule->source_order = sheet->next_source_order++;
-    if (!media) { if (!nested_rules_push(g_css_group, rule)) css_rule_release(rule); return; }
-    CSSAtRule at = {0};
-    at.type = CSS_AT_MEDIA;
-    snprintf(at.prelude, CSS_MAX_VALUE, "%s%s%s", g_css_group ? g_css_group->prelude : "", g_css_group ? " && " : "", media);
-    if (nested_rules_push(&at, rule)) sheet_add_at(sheet, &at);
-    else css_rule_release(rule);
-}
-
-static void css_layer_statement_cb(const char *s, size_t n, void *user) { css_layer_id(*(int *)user, s, n); }
 
 static void parse_stylesheet_inner(Lexer *l, CSSStyleSheet *sheet, CSSCallbacks *cb, int in_block) {
     while (!lex_eof(l)) {
@@ -1345,29 +1527,33 @@ static void parse_stylesheet_inner(Lexer *l, CSSStyleSheet *sheet, CSSCallbacks 
                 continue;
             }
 
-            if (at.type == CSS_AT_MEDIA || at.type == CSS_AT_SUPPORTS ||
-                css_starts_with_ci(kw, "layer") || css_starts_with_ci(kw, "container") ||
+            if (at.type == CSS_AT_MEDIA || at.type == CSS_AT_SUPPORTS) {
+                parse_cond_group(l, sheet, cb, at.type);
+                continue;
+            }
+
+            /* @layer / @container wrap ordinary rules: parse the body in place. */
+            if (css_starts_with_ci(kw, "layer") || css_starts_with_ci(kw, "container") ||
                 css_starts_with_ci(kw, "scope")) {
-                char tmp[CSS_MAX_VALUE] = {0}, conv[CSS_MAX_VALUE];
+                char tmp[CSS_MAX_VALUE] = {0};
                 lex_until(l, tmp, CSS_MAX_VALUE, ";{");
                 str_trim(tmp);
-                int is_layer = css_starts_with_ci(kw, "layer");
-                if (lex_peek(l) != '{') {
-                    if (is_layer) css_sel_split(tmp, strlen(tmp), css_layer_statement_cb, &g_css_layer_cur);
-                    if (lex_peek(l) == ';') lex_advance(l);
+                bool layer = css_starts_with_ci(kw, "layer");
+                if (lex_peek(l) == ';') {
+                    lex_advance(l);
+                    if (layer) css_layer_statement(tmp);
                     continue;
                 }
-                if (at.type == CSS_AT_MEDIA) parse_media_group(l, sheet, cb, tmp);
-                else if (at.type == CSS_AT_SUPPORTS) {
-                    if (css_supports(tmp)) parse_group_body(l, sheet, cb); else skip_block(l);
-                } else if (css_starts_with_ci(kw, "container")) {
-                    if (css_container_media(tmp, conv, sizeof conv)) parse_media_group(l, sheet, cb, conv);
-                    else skip_block(l);
-                } else {
-                    int saved = g_css_layer_cur;
-                    if (is_layer) g_css_layer_cur = css_layer_id(saved, tmp, strlen(tmp));
-                    parse_group_body(l, sheet, cb);
-                    g_css_layer_cur = saved;
+                if (lex_peek(l) == '{') {
+                    void *saved = malloc(sizeof g_css_ctx);
+                    if (!saved) { skip_block(l); continue; }
+                    memcpy(saved, &g_css_ctx, sizeof g_css_ctx);
+                    if (layer) css_layer_enter(tmp);
+                    else if (css_starts_with_ci(kw, "container")) css_container_enter(tmp);
+                    lex_advance(l);
+                    parse_stylesheet_inner(l, sheet, cb, 1);   /* stops at the matching '}' */
+                    memcpy(&g_css_ctx, saved, sizeof g_css_ctx);
+                    free(saved);
                 }
                 continue;
             }
@@ -1400,15 +1586,17 @@ static void parse_stylesheet_inner(Lexer *l, CSSStyleSheet *sheet, CSSCallbacks 
                             if (comma) *comma = '\0';
                             str_trim(stop);
                             CSSSelector *sel = *stop ? rule_selector_slot(kf) : NULL;
-                            CssSelScratch *w = sel ? (CssSelScratch *)calloc(1, sizeof *w) : NULL;
-                            if (w) {
+                            if (sel) {
                                 memset(sel, 0, sizeof(*sel));
-                                w->parts[0].type = CSS_SEL_TYPE;
-                                w->parts[0].name = css_sel_text(w, stop);
-                                w->nparts = 1;
-                                w->comps[0].part_count = 1;
-                                if (css_selector_keep(sel, w, 1)) kf->selector_count++;
-                                free(w);
+                                sel->compounds = calloc(1, sizeof(CSSCompound) + sizeof(CSSSelectorPart));
+                                if (!sel->compounds) break;
+                                sel->compounds[0].parts = (CSSSelectorPart *)(void *)(sel->compounds + 1);
+                                sel->compounds[0].parts[0].pseudo_arg = "";
+                                kf->selector_count++;
+                                snprintf(sel->compounds[0].parts[0].name, CSS_MAX_STR, "%s", stop);
+                                sel->compounds[0].parts[0].type = CSS_SEL_TYPE;
+                                sel->compounds[0].part_count = 1;
+                                sel->compound_count = 1;
                             }
                             if (!comma) break;
                             stop = comma + 1;
@@ -1460,6 +1648,7 @@ static void parse_stylesheet_inner(Lexer *l, CSSStyleSheet *sheet, CSSCallbacks 
         if (!rule) return;
         if (cb && cb->on_rule_start) cb->on_rule_start(cb->user_data);
 
+        css_context_stamp(rule);
         parse_selector_list(l, rule);
         lex_skip_ws(l);
 
@@ -1481,16 +1670,15 @@ static void parse_stylesheet_inner(Lexer *l, CSSStyleSheet *sheet, CSSCallbacks 
                     rule->specificity = rule->selectors[i].specificity;
             }
 
-            if (rule->selector_count > 0 && (rule->decl_count > 0 || cb))
-                css_emit_rule(sheet, rule, NULL);      /* the sheet now owns its arrays */
+            if (rule->selector_count > 0 || rule->decl_count > 0)
+                sheet_add_rule(sheet, rule);      /* the sheet now owns its arrays */
             else
                 css_rule_release(rule);
             for (int ni = 0; ni < nest.n; ni++) {
                 CSSRule *nr = &nest.items[ni].rule;
-                if (nr->selector_count > 0 && nr->decl_count > 0) css_emit_rule(sheet, nr, nest.items[ni].media);
+                if (nr->selector_count > 0 && nr->decl_count > 0) sheet_add_rule(sheet, nr);
                 else css_rule_release(nr);
                 free(nest.items[ni].text);
-                free(nest.items[ni].media);
             }
             free(nest.items);
         } else {
@@ -1636,7 +1824,10 @@ CSSStyleSheet *css_parse(const char *text, size_t len) {
     CSSStyleSheet *sheet = calloc(1, sizeof(CSSStyleSheet));
     Lexer l;
     lex_init(&l, text, len);
+    memset(&g_css_ctx, 0, sizeof g_css_ctx);
+    g_css_ctx.sheet = sheet;
     parse_stylesheet_inner(&l, sheet, NULL, 0);
+    g_css_ctx.sheet = NULL;
     css_resolve_vars(sheet);
     return sheet;
 }
@@ -1663,7 +1854,10 @@ void css_parse_cb(const char *text, size_t len, CSSCallbacks *cb) {
     CSSStyleSheet *sheet = calloc(1, sizeof(CSSStyleSheet));
     Lexer l;
     lex_init(&l, text, len);
+    memset(&g_css_ctx, 0, sizeof g_css_ctx);
+    g_css_ctx.sheet = sheet;
     parse_stylesheet_inner(&l, sheet, cb, 0);
+    g_css_ctx.sheet = NULL;
     css_free(sheet);
 }
 
@@ -1676,6 +1870,8 @@ void css_free(CSSStyleSheet *sheet) {
             css_rule_release(&sheet->at_rules[i].nested_rules[r]);
         free(sheet->at_rules[i].nested_rules);
     }
+    for (int i = 0; i < sheet->context_count; i++) free(sheet->context[i].text);
+    free(sheet->context);
     free(sheet->rules);
     free(sheet->at_rules);
     free(sheet->charset);
